@@ -1,0 +1,1108 @@
+"""diagtui screen: a DOS-utility-style column browser, keyboard only.
+
+    Modems  →  what this modem has  →  the rows for it (actions first, then data)
+
+  ↑ ↓        move; the data column scrolls with the cursor (▲ / ▼ N more on its frame)
+  PgUp PgDn  a page at a time
+  → / Enter  go in; on an action row, do it; on a row with more behind it, open it
+  ← / Esc    go back
+  letters    the commands in the bottom legend (they act on the highlighted modem)
+
+The model (``Model``) is pure: keys in, state out; ``draw()`` renders it onto any
+canvas (curses for real, ``TextCanvas`` in tests). Slow work runs on threads as a
+``Job`` whose progress the screen shows every redraw.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from diaggrok import capture_stats
+from diaggrok.coverage import log_name
+from diagmunge import at, ports
+
+from diagtui import logging_ as lg, qdb, store
+
+# ── colours (curses pair numbers; TextCanvas ignores them) ───────────────────
+NORMAL, BAR, TITLE, HEAD, OK, WARN, BAD, DIM, KEY, BAR_DIM, ACTION = range(1, 12)
+
+ITEMS = ["Details", "Logging", "qdb files", "Notes", "Ports", "Activity", "Folder"]
+SPIN = "|/-\\"
+
+HELP = """diagtui — cellular modem logging
+
+Moving around
+  Up / Down          move; the right-hand column scrolls with the cursor
+  PgUp / PgDn        a page at a time
+  Right / Enter      go in. On a ▸ action row, do it. On a port, open its tools.
+  Left / Esc         go back
+
+Commands (they act on the highlighted modem; the bottom line shows what applies)
+  R   Read modem + SIM details (identity, firmware, IMEI, SIM, IMSI, ICCID, network)
+  S   Start DIAG logging (pick what to log)
+  X   Stop logging. The modem's logging settings are switched back off.
+  D   Download the qdb: every file the modem's DIAG file server offers
+  N   Add a note. It is saved with the time, so it lines up with the logs.
+  F5  Rescan for modems
+  F1  This help
+  Q   Quit. Logging that is running keeps running.
+
+Where things are saved
+  ~/diagtui/<Vendor>_<Model>_<serial or IMEI>/<date-time>/
+  activity.log in that folder records everything diagtui did.
+"""
+
+
+# ── rows ─────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Row:
+    label: str
+    value: str | None = None
+    style: int = NORMAL
+    action: Callable | None = None      # Enter does this (an ▸ action row)
+    hotkey: str = ""                    # shown on the action row
+    opens: Callable | None = None       # Enter opens this (a full-screen view)
+    note: str = ""                      # dim text after the value (e.g. the raw AT answer)
+
+    @property
+    def is_action(self) -> bool:
+        return self.action is not None
+
+
+@dataclass
+class Line:
+    """One screen line of a Row (a long Row continues on extra Lines)."""
+    row: Row
+    left: str
+    right: str | None
+    first: bool
+
+
+def layout_rows(rows: list[Row], lw: int, width: int) -> list[Line]:
+    """Rows → screen lines; a value too long for the column continues under the value."""
+    out: list[Line] = []
+    vw = max(10, width - lw - 1)
+    for r in rows:
+        if r.is_action:
+            text = f"▸ {r.label}"
+            out.append(Line(r, text + (f"  [{r.hotkey}]" if r.hotkey else ""), None, True))
+            continue
+        if r.value is None:
+            text, first = _CTRL.sub(" ", r.label), True
+            while len(text) > width:
+                cut = text.rfind(" ", 0, width)
+                cut = cut if cut > width // 2 else width
+                out.append(Line(r, text[:cut], None, first))
+                text, first = "  " + text[cut:].lstrip(), False
+            out.append(Line(r, text, None, first))
+            continue
+        val = _CTRL.sub(" ", r.value) + (f"   {r.note}" if r.note else "")
+        first = True
+        while len(val) > vw:
+            cut = val.rfind(" ", 0, vw)
+            cut = cut if cut > vw // 2 else vw
+            out.append(Line(r, r.label if first else "", val[:cut], first))
+            val, first = val[cut:].lstrip(), False
+        out.append(Line(r, r.label if first else "", val, first))
+    return out
+
+
+def raw_lines(d: dict, r: dict) -> list[str]:
+    """The modem's reply lines for one Details row, as saved in info.json."""
+    return (d.get("raw", {}).get(r["cmd"]) or {}).get("lines") or [r["value"]]
+
+
+def reply_parts(d: dict, r: dict) -> list[str]:
+    """A reply as separate fields: one per line, and one per tab-separated field."""
+    lines = raw_lines(d, r)
+    if not r["ok"]:
+        return [r["value"]]
+    out = []
+    for ln in lines:
+        ln = at.strip_prefix(ln, r["cmd"])
+        # split on tabs, or on a wide gap that starts a new "Name:" field
+        for part in re.split(r"\t+|\s{3,}(?=[A-Za-z][\w ./()#-]{0,30}:)", ln):
+            part = " ".join(part.split()).strip(" |")
+            if part:
+                out.append(part)
+    return out or ["(empty)"]
+
+
+def short_vendor(v: str) -> str:
+    return {"Sierra Wireless": "Sierra"}.get(v, v)
+
+
+def modem_label(m: ports.Modem) -> str:
+    return f"{short_vendor(m.vendor)} {m.short_model}".strip() if m.model else m.vendor
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{n / 1e3:.1f} kB"
+
+
+def _clock(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 60}:{sec % 60:02d}" if sec < 3600 else f"{sec // 3600}:{sec % 3600 // 60:02d}h"
+
+
+# ── state ────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Prompt:
+    kind: str                       # confirm | pick | text
+    text: str
+    on_done: object                 # callable(value) ; value None = cancelled
+    options: list = field(default_factory=list)   # pick: [(label, value)]
+    sel: int = 0
+    value: str = ""
+
+
+@dataclass
+class Pager:
+    title: str
+    lines: list[str]
+    top: int = 0
+    refresh: Callable | None = None   # a live view: called each redraw for fresh lines
+    keys: Callable | None = None      # extra key handler for a live view
+
+
+@dataclass
+class Job:
+    what: str                       # "Downloading the qdb"
+    started: float = field(default_factory=time.monotonic)
+    last: str = ""                  # the latest progress line
+    done: str | None = None         # final message once finished
+    ended: float | None = None
+
+
+class Model:
+    def __init__(self, scan=ports.find_modems, probe_fn=None, threads: bool = True) -> None:
+        self.scan_fn = scan
+        self.probe_fn = probe_fn or (lambda m: (ports.probe_modem(m), ports.identify(m)))
+        self.threads = threads
+        self.lock = threading.Lock()
+        self.modems: list[ports.Modem] = []
+        self.ready: set[str] = set()
+        self.jobs: dict[str, Job] = {}           # modem key → its running (or just-ended) job
+        self.col = 0                             # focused column: 0 modems, 1 items, 2 data
+        self.sel = [0, 0, 0]
+        self.top2 = 0                            # first visible line of the data column
+        self.view = (22, 70, 28)                 # (label width, column width, visible lines)
+        self.message = "Looking for modems…"
+        self.prompt: Prompt | None = None
+        self.pager: Pager | None = None
+        self.quit = False
+        self.rates: dict[str, tuple] = {}
+        self.tails: dict[str, list] = {}         # modem key → [capture path, Tail, last poll]
+        self.tick = 0
+
+    # ── helpers ──────────────────────────────────────────────────────────────
+    @property
+    def modem(self) -> ports.Modem | None:
+        return self.modems[self.sel[0]] if self.modems and self.sel[0] < len(self.modems) else None
+
+    @property
+    def item(self) -> str:
+        return ITEMS[self.sel[1]]
+
+    def say(self, text: str, m: ports.Modem | None = None) -> None:
+        with self.lock:
+            self.message = text
+        if m is not None:
+            self.log(m, text)
+
+    def log(self, m: ports.Modem, text: str) -> None:
+        s = store.find_session(m)
+        if s is None:
+            s = store.open_session(m)
+        try:
+            s.activity(text)
+        except OSError:
+            pass
+
+    def bg(self, fn) -> None:
+        if self.threads:
+            threading.Thread(target=fn, daemon=True).start()
+        else:
+            fn()
+
+    def busy(self, m: ports.Modem) -> Job | None:
+        j = self.jobs.get(m.key)
+        return j if j and j.done is None else None
+
+    def run_job(self, m: ports.Modem, what: str, fn: Callable[[Job], str]) -> None:
+        """Run ``fn(job)`` on a thread; it returns the final message. Progress shows live."""
+        job = Job(what)
+        self.jobs[m.key] = job
+        self.say(f"{what}…", m)
+
+        def run():
+            try:
+                msg = fn(job)
+            except Exception as exc:          # shown, logged, never a silent hang
+                msg = f"{what} failed: {exc}"
+            job.ended = time.monotonic()
+            job.done = f"{msg}  (took {_clock(job.ended - job.started)})"
+            self.say(job.done, m)
+        self.bg(run)
+
+    def disk_guard(self, now: float | None = None) -> list[str]:
+        """Stop any capture whose disk reached the floor. Called from the
+        app loop for EVERY modem, not just the one on screen. The stop is the
+        normal one: SIGTERM, so diaggulp turns the modem's logging off. Returns
+        the keys of the modems it stopped."""
+        now = time.monotonic() if now is None else now
+        if now - getattr(self, "_disk_checked", -1e9) < 2.0:
+            return []
+        self._disk_checked = now
+        stopped = []
+        for m in list(self.modems):
+            if self.busy(m) or not logging_running(m):
+                continue
+            s = store.find_session(m)
+            cur = lg.current(s) if s else None
+            o = lg.disk_outlook(cur["file"], None) if cur and cur.get("file") else None
+            if o is None or o.level != "floor":
+                continue
+            why = (f"Disk nearly full ({o.free / 2**30:.1f} GB free, floor "
+                   f"{lg.disk_floor() / 2**30:.1f} GB): stopping {m.model} logging")
+            self.say(why, m)
+
+            def work(job: Job, s=s, m=m) -> str:
+                res = lg.stop(s, on_line=lambda x: (setattr(job, "last", x), self.log(m, x)))
+                return ("Stopped for low disk, but the modem may still be logging (forced stop)"
+                        if res.get("killed") else
+                        "Stopped for low disk; the modem's logging is off")
+            self.run_job(m, why, work)
+            stopped.append(m.key)
+        return stopped
+
+    # ── scanning ─────────────────────────────────────────────────────────────
+    def rescan(self) -> None:
+        self.modems = self.scan_fn()
+        self.ready = set()
+        self.sel[0] = min(self.sel[0], max(0, len(self.modems) - 1))
+        self.message = (f"{len(self.modems)} modem(s) found; checking their ports…"
+                        if self.modems else "No modem found on USB or PCIe. Plug one in, F5.")
+        busy_ports = lg_busy_ports()
+        for m in self.modems:
+            def one(m=m):
+                for p in m.ports:
+                    if p.node in busy_ports:
+                        p.role, p.how = "DIAG", "in use by diagtui logging"
+                try:
+                    self.probe_fn(m)
+                finally:
+                    with self.lock:
+                        self.ready.add(m.key)
+                        if len(self.ready) == len(self.modems):
+                            self.message = f"{len(self.modems)} modem(s) ready."
+            self.bg(one)
+
+    # ── keys ─────────────────────────────────────────────────────────────────
+    def key(self, k: str) -> None:
+        """``k``: 'UP','DOWN','LEFT','RIGHT','ENTER','ESC','PGUP','PGDN','F1','F5','BS' or a char."""
+        if self.prompt:
+            return self._prompt_key(k)
+        if self.pager:
+            return self._pager_key(k)
+        if k in ("UP", "DOWN", "PGUP", "PGDN"):
+            self._move(k)
+        elif k in ("RIGHT", "ENTER"):
+            self._go_in(k)
+        elif k in ("LEFT", "ESC"):
+            self.col = max(0, self.col - 1)
+        elif k == "F1":
+            self.pager = Pager("Help", HELP.splitlines())
+        elif k == "F5":
+            self.rescan()
+        elif k.upper() == "Q":
+            if any(logging_running(m) for m in self.modems):
+                self.prompt = Prompt("confirm", "Logging keeps running after you quit. Quit? (Y/N)",
+                                     lambda v: setattr(self, "quit", bool(v)))
+            else:
+                self.quit = True
+        elif k.upper() in COMMANDS and self.modem is not None:
+            COMMANDS[k.upper()](self, self.modem)
+
+    def lines(self) -> list[Line]:
+        lw, width, _vis = self.view
+        return layout_rows(self.rows(self.modem, self.item), lw, width) if self.modem else []
+
+    def _move(self, k: str) -> None:
+        step = {"UP": -1, "DOWN": 1, "PGUP": -self.view[2], "PGDN": self.view[2]}[k]
+        if self.col == 0:
+            self.sel[0] = min(max(0, len(self.modems) - 1), max(0, self.sel[0] + step))
+            self.sel[2], self.top2 = 0, 0
+        elif self.col == 1:
+            self.sel[1] = min(len(ITEMS) - 1, max(0, self.sel[1] + step))
+            self.sel[2], self.top2 = 0, 0
+        else:
+            n = len(self.lines())
+            self.sel[2] = min(max(0, n - 1), max(0, self.sel[2] + step))
+            self._scroll_to_cursor()
+
+    def _scroll_to_cursor(self) -> None:
+        vis = self.view[2]
+        if self.sel[2] < self.top2:
+            self.top2 = self.sel[2]
+        elif self.sel[2] >= self.top2 + vis:
+            self.top2 = self.sel[2] - vis + 1
+
+    def _go_in(self, k: str) -> None:
+        m = self.modem
+        if m is None:
+            return
+        if self.col < 2:
+            if self.col == 0 and m.key not in self.ready:
+                self.say("Still checking this modem's ports, one moment…")
+                return
+            self.col += 1
+            if self.col == 2:
+                # land on the first data line, not on an action row, when arriving with →
+                lines = self.lines()
+                if k == "RIGHT":
+                    self.sel[2] = 0
+                self.top2 = 0
+                if not lines:
+                    self.col = 1
+            return
+        lines = self.lines()
+        if not lines:
+            return
+        row = lines[min(self.sel[2], len(lines) - 1)].row
+        if row.action:
+            row.action()
+        elif row.opens:
+            row.opens()
+
+    def _pager_key(self, k: str) -> None:
+        pg = self.pager
+        if pg.keys and pg.keys(k):
+            return
+        page = max(1, self.view[2])
+        if k in ("ESC", "LEFT") or (k.upper() == "Q" and not pg.keys):
+            self.pager = None
+        elif k == "DOWN":
+            pg.top = min(max(0, len(pg.lines) - 1), pg.top + 1)
+        elif k == "UP":
+            pg.top = max(0, pg.top - 1)
+        elif k == "PGDN":
+            pg.top = min(max(0, len(pg.lines) - page), pg.top + page)
+        elif k == "PGUP":
+            pg.top = max(0, pg.top - page)
+
+    def _prompt_key(self, k: str) -> None:
+        p = self.prompt
+        done = None
+        if p.kind == "confirm":
+            if k.upper() == "Y":
+                done = (True,)
+            elif k.upper() == "N" or k == "ESC":
+                done = (None,)
+        elif p.kind == "pick":
+            if k == "UP":
+                p.sel = max(0, p.sel - 1)
+            elif k == "DOWN":
+                p.sel = min(len(p.options) - 1, p.sel + 1)
+            elif k in ("ENTER", "RIGHT"):
+                done = (p.options[p.sel][1],)
+            elif k in ("ESC", "LEFT"):
+                done = (None,)
+        else:  # text
+            if k == "ENTER":
+                done = (p.value.strip() or None,)
+            elif k == "ESC":
+                done = (None,)
+            elif k == "BS":
+                p.value = p.value[:-1]
+            elif len(k) == 1 and k.isprintable():
+                p.value += k
+        if done is not None:
+            self.prompt = None
+            p.on_done(done[0])
+
+    # ── what the data column holds ───────────────────────────────────────────
+    def rows(self, m: ports.Modem | None, item: str) -> list[Row]:
+        if m is None:
+            return [Row("No modem selected.", style=DIM)]
+        out: list[Row] = []
+        j = self.jobs.get(m.key)
+        if j and (j.done is None or time.monotonic() - (j.ended or 0) < 8):
+            out += job_rows(j, self.tick)
+        out += ROWS[item](self, m)
+        return out
+
+    def item_badge(self, m: ports.Modem, item: str) -> tuple[str, int]:
+        s = store.find_session(m)
+        if item == "Logging" and s and logging_running(m):
+            return "● LIVE", OK
+        if item == "qdb files" and s:
+            n = sum(1 for p in (s.folder / "qdb").rglob("*.qdb") if p.is_file())
+            return (f"{n}", NORMAL) if n else ("", NORMAL)
+        if item == "Notes" and s:
+            n = len(s.notes())
+            return (f"{n}", NORMAL) if n else ("", NORMAL)
+        if item == "Details" and s and store.load_info(s):
+            return "read", DIM
+        return "", NORMAL
+
+    def legend(self) -> list[tuple[str, str]]:
+        if self.prompt:
+            return {"confirm": [("Y", "Yes"), ("N", "No")],
+                    "pick": [("↑↓", "Choose"), ("Enter", "OK"), ("Esc", "Cancel")],
+                    "text": [("Enter", "Save"), ("Esc", "Cancel")]}[self.prompt.kind]
+        if self.pager:
+            extra = getattr(self.pager, "legend", None) or []
+            return extra + [("↑↓", "Line"), ("PgUp/PgDn", "Page"), ("Esc", "Back")]
+        keys = [("F1", "Help")]
+        m = self.modem
+        if m is not None and m.key in self.ready:
+            if m.role("AT"):
+                keys.append(("R", "Read details"))
+            if m.role("DIAG"):
+                keys.append(("X", "Stop log") if logging_running(m) else ("S", "Start log"))
+                keys.append(("D", "Get qdb"))
+            keys.append(("N", "Note"))
+        keys += [("F5", "Rescan"), ("Q", "Quit")]
+        return keys
+
+
+def job_rows(j: Job, tick: int) -> list[Row]:
+    if j.done is None:
+        el = _clock(time.monotonic() - j.started)
+        rows = [Row(f"{SPIN[tick % 4]} IN PROGRESS: {j.what}  {el}", style=WARN)]
+        if j.last:
+            rows.append(Row(f"  {j.last}", style=DIM))
+    else:
+        rows = [Row(f"✓ {j.done}" if "failed" not in j.done else f"✗ {j.done}",
+                    style=OK if "failed" not in j.done else BAD)]
+    return rows + [Row("")]
+
+
+# ── per-item rows ────────────────────────────────────────────────────────────
+
+def rows_details(md: Model, m: ports.Modem) -> list[Row]:
+    s = store.find_session(m)
+    rows = [Row("Read modem + SIM details", action=lambda: cmd_read(md, m), hotkey="R")
+            ] if m.role("AT") else []
+    rows += [Row(""), Row("Model", m.model or "?"), Row("Firmware", m.firmware or "?"),
+             Row("Connection", f"{m.bus}  {m.vid_pid}"),
+             Row("Serial number", m.serial or "-",
+                 note="(factory placeholder)" if ports.placeholder_serial(m.serial) else "")]
+    d = store.load_info(s) if s else None
+    if d:
+        rows += [Row(""), Row(f"Read at {d['read_at'][11:19]} UTC over {d['port']}", style=DIM)]
+        for r in d["rows"]:
+            parts = reply_parts(d, r)
+            # ok: the answer in words. Not ok: why, when the modem's own words are
+            # only "ERROR"; a real failure keeps those words, dimmed.
+            plain = (at.explain(r["cmd"], r["value"]) if r["ok"]
+                     else at.explain_error(r["cmd"], raw_lines(d, r), d["rows"]))
+            for i, part in enumerate(parts):
+                if i == 0 and plain:
+                    rows.append(Row(r["label"], plain, note=f"[{part}]"))
+                else:
+                    rows.append(Row(r["label"] if i == 0 else "", part,
+                                    style=NORMAL if r["ok"] else DIM))
+    return rows
+
+
+def rows_logging(md: Model, m: ports.Modem) -> list[Row]:
+    s = store.find_session(m)
+    live = logging_running(m)
+    rows: list[Row] = []
+    if m.role("DIAG"):
+        rows.append(Row("Stop logging", action=lambda: cmd_stop(md, m), hotkey="X") if live
+                    else Row("Start logging…", action=lambda: cmd_start(md, m), hotkey="S"))
+    else:
+        rows.append(Row("This modem has no DIAG port that answered, so it cannot log.",
+                        style=DIM))
+    if not s:
+        return rows
+    prev = md.rates.get(m.key)
+    st, now = lg.status(s, prev)
+    if prev is None or now[0] - prev[0] >= 1.0:     # a rate over ≥1 s, not per redraw
+        md.rates[m.key] = now
+    if st.state != "NOT STARTED":
+        style = {"LOGGING": OK, "STALLED": WARN}.get(st.state, DIM)
+        rows += [Row(""), Row("State", st.state, style), Row("What", st.label),
+                 Row("Size", _mb(st.bytes)),
+                 Row("Rate", "-" if st.rate is None else f"{st.rate / 1e3:.1f} kB/s"),
+                 Row("Last data", "-" if st.last_data_s is None
+                     else f"{st.last_data_s:.0f} s ago"),
+                 Row("File", Path(st.file).name)]
+        rows += disk_rows(st)
+        if st.ended_alone:
+            rows.append(Row(f"⚠ The capture ended by itself: {st.ended_alone}", style=BAD))
+            seen = md.__dict__.setdefault("ended_logged", set())
+            if st.file not in seen:          # once per capture, not per redraw
+                seen.add(st.file)
+                md.log(m, f"Capture ended by itself: {st.ended_alone}")
+        if st.state == "STALLED":
+            rows.append(Row("No new data for a while: the modem may be idle.", style=WARN))
+        if st.file:
+            rows += live_breakdown(md, m, Path(st.file), live, st.preset)
+    caps = sorted(s.folder.glob("diag-*.hdlc"))
+    if caps:
+        rows += [Row(""), Row("Captures this session (Enter checks one)", style=HEAD)]
+        rows += [Row(c.name, _mb(c.stat().st_size), opens=(lambda c=c: open_check(md, m, c)),
+                     note="checked" if c.with_suffix(".check.json").exists() else "")
+                 for c in caps]
+    return rows
+
+
+def _hours(sec: float) -> str:
+    return f"{sec / 60:.0f} min" if sec < 3600 else f"{sec / 3600:.1f} h"
+
+
+def disk_rows(st: lg.Status) -> list[Row]:
+    """Free space on the capture's disk, and how long until the floor."""
+    if not st.file or not st.running:
+        return []
+    o = lg.disk_outlook(st.file, st.rate)
+    if o is None:
+        return []
+    free = f"{o.free / 2**30:.1f} GB free"
+    if o.level == "floor":
+        return [Row("Disk", f"{free}: at the floor, stopping", style=BAD)]
+    if o.seconds_left is None:
+        return [Row("Disk", free, style=DIM)]
+    style = {"bad": BAD, "warn": WARN}.get(o.level, NORMAL)
+    return [Row("Disk", f"{free} · full in ~{_hours(o.seconds_left)}", style=style)]
+
+
+def live_breakdown(md: Model, m: ports.Modem, cap: Path, live: bool,
+                   preset: str = "") -> list[Row]:
+    """What is coming in, per type and per log code, read from the capture as it grows.
+
+    Live only: a stopped capture shows its saved check instead (rates over a file
+    read in one go would be meaningless)."""
+    if not live:
+        saved = cap.with_suffix(".check.json")
+        if not saved.exists():
+            return [Row(""), Row("Stopped. Enter on the capture below checks it.", style=DIM)]
+        res = json.loads(saved.read_text())
+        rows = [Row(""), Row(f"{'Checked: what flowed':<26}{'messages':>12}{'MB':>9}", style=HEAD)]
+        rows += [Row(f"  {c['name'][:24]:<24}{c['count']:>12,}{c['bytes'] / 1e6:>9.2f}")
+                 for c in res["categories"]]
+        bad = sum(1 for p in res["parsers"] if p["status"] != "parsed")
+        rows.append(Row(f"{len(res['parsers'])} log code/version pairs, {bad} without a parser",
+                        style=WARN if bad else DIM))
+        return rows
+    t = md.tails.get(m.key)
+    if t is None or t[0] != cap:
+        # start near the end: the breakdown is about what is coming in now
+        start = max(0, cap.stat().st_size - (1 << 20)) if cap.exists() else 0
+        t = md.tails[m.key] = [cap, capture_stats.Tail(cap, start=start), 0.0]
+    now = time.monotonic()
+    if now - t[2] >= 0.5:
+        t[1].poll(now)
+        t[2] = now
+    st = t[1].stats
+    if not st.total.count:
+        return [Row(""), Row("Waiting for data…", style=DIM)]
+    total = st.rates(10, now)["total"][1]
+    rows = [Row(""), Row(f"{'Coming in (last 10 s)':<26}{'msgs/s':>9}{'kB/s':>9}{'total':>12}",
+                         style=HEAD)]
+    for r in sorted(st.rows("category", 10, now), key=lambda r: -r.byte_rate):
+        rows.append(Row(f"  {r.name[:24]:<24}{r.rate:>9.1f}{r.byte_rate / 1e3:>9.1f}"
+                        f"{r.count:>12,}"))
+    rows += f3_warning(st, preset, now)
+    top = st.top_codes(12, by="rate", kind=capture_stats.LOG, window_s=10, now=now)
+    if top:
+        rows += [Row(""), Row(f"{'Top log codes':<26}{'msgs/s':>9}{'kB/s':>9}{'total':>12}"
+                              f"{'share':>7}", style=HEAD)]
+        for r in top:
+            share = r.byte_rate / max(1e-9, total) * 100
+            quiet = r.last_seen is not None and now - r.last_seen > 10
+            name = f"0x{r.key:04X} {log_name(r.key)}"
+            rows.append(Row(f"  {name[:24]:<24}{r.rate:>9.1f}{r.byte_rate / 1e3:>9.1f}"
+                            f"{r.count:>12,}{share:>6.0f}%" + ("  quiet" if quiet else ""),
+                            style=WARN if share >= 50 else DIM if quiet else NORMAL))
+    rows.append(Row(f"{st.total.count:,} frames since this view opened · {st.bad_crc} bad "
+                    "checksum", style=DIM))
+    return rows
+
+
+def f3_warning(st: capture_stats.Stats, preset: str, now: float) -> list[Row]:
+    """F3 is over half of what is coming in, on a preset that did not arm it.
+
+    The F3 mask is sticky on the modem, so an earlier tool can leave it on; this
+    capture did not arm it, so stopping will not turn it off either."""
+    if not preset or lg.asks_for_f3(preset):
+        return []
+    share = st.f3_share(10, now)
+    if share is None or share <= 0.5:
+        return []
+    return [Row(f"⚠ Debug messages (F3) are {share * 100:.0f}% of the data, but this "
+                "preset does not turn them on.", style=WARN),
+            Row("  Another tool probably left them on: the setting stays on the modem.",
+                style=WARN)]
+
+
+def open_check(md: Model, m: ports.Modem, cap: Path) -> None:
+    """Enter on a capture: check it (or show the saved check) full screen."""
+    from diagtui import check
+    saved = cap.with_suffix(".check.json")
+
+    def show(res: dict) -> None:
+        md.pager = Pager(f"Capture check · {cap.name}",
+                         check.report_lines(res, NORMAL, HEAD, OK, WARN, BAD, DIM))
+    if saved.exists() and saved.stat().st_mtime >= cap.stat().st_mtime:
+        show(json.loads(saved.read_text()))
+        return
+    if logging_running(m) and lg.current(store.find_session(m)).get("file") == str(cap):
+        md.say("This capture is still being written. Stop logging (X) first, then check it.")
+        return
+
+    def work(job: Job) -> str:
+        res = check.run(cap, on_line=lambda x: setattr(job, "last", x))
+        show(res)
+        bad = sum(1 for p in res["parsers"] if p["status"] != "parsed")
+        return f"Capture checked: {len(res['parsers'])} code/version pairs, {bad} without a parser"
+    md.run_job(m, f"Checking {cap.name}", work)
+
+
+def rows_qdb(md: Model, m: ports.Modem) -> list[Row]:
+    s = store.find_session(m)
+    rows: list[Row] = []
+    if m.role("DIAG"):
+        rows += [Row("Download every file the modem serves", action=lambda: cmd_qdb(md, m),
+                     hotkey="D"),
+                 Row("Just list what it serves", action=lambda: cmd_qdb_list(md, m))]
+    else:
+        rows.append(Row("This modem has no DIAG port that answered.", style=DIM))
+    files = sorted(p for p in (s.folder / "qdb").rglob("*") if p.is_file()) if s else []
+    meta = (s.meta().get("qdb") or {}) if s else {}
+    if not files:
+        rows += [Row(""), Row("None downloaded yet.", style=DIM)]
+        return rows
+    fw = (s.meta().get("modem") or {}).get("firmware") or m.firmware or "?"
+    rows += [Row(""), Row(f"Downloaded {meta.get('at', '')[11:19]} from firmware {fw}",
+                          style=HEAD)]
+    for p in files:
+        if p.suffix == ".qdb":
+            rows.append(Row(f"qdb {p.stem[:8]}…", _mb(p.stat().st_size), note=p.name))
+        elif p.name != "pull.log":
+            rows.append(Row(p.name, _mb(p.stat().st_size)))
+    return rows
+
+
+def rows_notes(md: Model, m: ports.Modem) -> list[Row]:
+    s = store.find_session(m)
+    rows = [Row("Add a note", action=lambda: cmd_note(md, m), hotkey="N")]
+    notes = s.notes() if s else []
+    if notes:
+        rows.append(Row(""))
+        rows += [Row(n["t"][11:19], n["text"]) for n in notes]
+    return rows
+
+
+def port_role_name(role: str) -> str:
+    """``AT2`` → ``AT (2nd)``, ``AT3`` → ``AT (3rd)``; other roles as they are."""
+    if ports.is_at(role) and role != "AT":
+        n = int(role[2:])
+        suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+        return f"AT ({n}{suffix})"
+    return role
+
+
+def rows_ports(md: Model, m: ports.Modem) -> list[Row]:
+    names = {"?": "unknown"}
+    rows = [Row("Enter on a port opens its tools.", style=DIM), Row("")]
+    for p in m.ports:
+        rows.append(Row(p.node or "(USB, no port)",
+                        f"{names.get(p.role) or port_role_name(p.role):<9} if{p.interface}  {p.usb_class}  "
+                        f"{p.driver}", opens=(lambda p=p: open_port_tools(md, m, p))))
+    return rows
+
+
+def rows_activity(md: Model, m: ports.Modem) -> list[Row]:
+    s = store.find_session(m)
+    lines = s.activity_lines() if s else []
+    return [Row(ln[11:]) for ln in lines] or [Row("Nothing yet.", style=DIM)]
+
+
+def rows_folder(md: Model, m: ports.Modem) -> list[Row]:
+    s = store.find_session(m)
+    if not s:
+        return [Row("Nothing saved yet for this modem today.", style=DIM)]
+    return [Row(str(s.folder), style=HEAD)] + [
+        Row(str(p.relative_to(s.folder)), _mb(p.stat().st_size)) for p in s.files()]
+
+
+ROWS = {"Details": rows_details, "Logging": rows_logging, "qdb files": rows_qdb,
+        "Notes": rows_notes, "Ports": rows_ports, "Activity": rows_activity,
+        "Folder": rows_folder}
+
+
+# ── commands (one key each, on the highlighted modem) ────────────────────────
+
+def logging_running(m: ports.Modem) -> bool:
+    s = store.find_session(m)
+    if not s:
+        return False
+    cur = lg.current(s)
+    return bool(cur and lg.alive(cur.get("pid")))
+
+
+def lg_busy_ports() -> set[str]:
+    out, root = set(), store.home()
+    for cap in (root.glob("*/*/capture.json") if root.exists() else []):
+        try:
+            rec = json.loads(cap.read_text())
+        except (OSError, ValueError):
+            continue
+        if lg.alive(rec.get("pid")):
+            out.add(rec.get("port"))
+    return out
+
+
+def _guard(md: Model, m: ports.Modem, need: str) -> bool:
+    if m.key not in md.ready:
+        md.say("Still checking this modem's ports, one moment…")
+        return False
+    j = md.busy(m)
+    if j:
+        md.say(f"Busy: {j.what} ({_clock(time.monotonic() - j.started)})")
+        return False
+    if need and not m.role(need):
+        md.say(f"This modem has no {need} port that answered.")
+        return False
+    return True
+
+
+def _show(md: Model, item: str) -> None:
+    """Bring ``item`` into view for the highlighted modem (top of its column)."""
+    md.sel[1] = ITEMS.index(item)
+    md.sel[2], md.top2 = 0, 0
+
+
+def cmd_read(md: Model, m: ports.Modem) -> None:
+    if not _guard(md, m, "AT"):
+        return
+    _show(md, "Details")
+
+    def work(job: Job) -> str:
+        s = store.open_session(m)
+        store.read_info(m, s, on_progress=lambda done, total, line: setattr(job, "last", line))
+        return "Details read and saved"
+    md.run_job(m, "Reading modem + SIM details", work)
+
+
+def cmd_start(md: Model, m: ports.Modem) -> None:
+    if not _guard(md, m, "DIAG"):
+        return
+    if logging_running(m):
+        md.say("Already logging. X stops it.")
+        return
+    opts = [(label, key) for key, (label, _a) in lg.PRESETS.items()]
+
+    def picked(preset):
+        if preset is None:
+            md.say("Cancelled.")
+            return
+        try:
+            s = store.open_session(m)
+            rec = lg.start(m, s, preset)
+            _show(md, "Logging")
+            md.say(f"Logging started: {rec['label']}.", m)
+        except lg.LoggingError as exc:
+            md.say(f"Could not start logging: {exc}", m)
+    md.prompt = Prompt("pick", f"Log what from {modem_label(m)}?", picked, options=opts,
+                       sel=[k for _l, k in opts].index("signalling"))
+
+
+def cmd_stop(md: Model, m: ports.Modem) -> None:
+    """Stop now, with no confirmation. Progress shows the turn-off steps."""
+    if not logging_running(m):
+        md.say("Not logging.")
+        return
+    _show(md, "Logging")
+
+    def work(job: Job) -> str:
+        res = lg.stop(store.find_session(m),
+                      on_line=lambda x: (setattr(job, "last", x), md.log(m, x)))
+        return ("Stopped, but the modem may still be logging (forced stop)"
+                if res.get("killed") else "Logging stopped; the modem's logging is off")
+    md.run_job(m, "Stopping logging, switching the modem's logging back off", work)
+
+
+def cmd_qdb(md: Model, m: ports.Modem) -> None:
+    if not _guard(md, m, "DIAG"):
+        return
+    if logging_running(m):
+        md.say("Stop logging first (X): the download uses the same DIAG port.")
+        return
+    _show(md, "qdb files")
+
+    def work(job: Job) -> str:
+        s = store.open_session(m)
+
+        def line(x: str) -> None:
+            job.last = x
+            md.log(m, x)
+        rc = qdb.pull_all(m, s, on_line=line)
+        s.update(qdb={**(s.meta().get("qdb") or {}),
+                      "at": datetime.now().isoformat(timespec="seconds")})
+        return "qdb downloaded" if rc == 0 else f"qdb download failed (exit {rc}); see Activity"
+    md.run_job(m, "Downloading the qdb", work)
+
+
+def cmd_qdb_list(md: Model, m: ports.Modem) -> None:
+    if not _guard(md, m, "DIAG"):
+        return
+    if logging_running(m):
+        md.say("Stop logging first (X): listing uses the same DIAG port.")
+        return
+    _show(md, "Activity")
+
+    def work(job: Job) -> str:
+        def line(x: str) -> None:
+            job.last = x
+            md.log(m, x)
+        rc = qdb.list_files(m, on_line=line)
+        return "Listed what the modem serves (see Activity)" if rc == 0 else \
+            f"Listing failed (exit {rc}); see Activity"
+    md.run_job(m, "Asking the modem what files it serves", work)
+
+
+def cmd_note(md: Model, m: ports.Modem) -> None:
+    def saved(text):
+        if text:
+            store.open_session(m).note(text)
+            md.say(f"Note saved: {text}", m)
+    md.prompt = Prompt("text", "Note:", saved)
+
+
+COMMANDS = {"R": cmd_read, "S": cmd_start, "X": cmd_stop, "D": cmd_qdb, "N": cmd_note}
+
+
+def open_port_tools(md: Model, m: ports.Modem, p: ports.Port) -> None:
+    """Enter on a port: its tools (filled in by diagtui.porttools once that lands)."""
+    try:
+        from diagtui import porttools
+    except ImportError:
+        md.say(f"Tools for {p.role} ports are coming next.")
+        return
+    porttools.open_for(md, m, p)
+
+
+# ── drawing ──────────────────────────────────────────────────────────────────
+
+class TextCanvas:
+    """A plain character grid: what tests (and screenshots) read."""
+
+    def __init__(self, w: int = 120, h: int = 35) -> None:
+        self.w, self.h = w, h
+        self.grid = [[" "] * w for _ in range(h)]
+
+    def text(self, y: int, x: int, s: str, attr: int = NORMAL) -> None:
+        if 0 <= y < self.h:
+            for i, ch in enumerate(s):
+                if 0 <= x + i < self.w:
+                    self.grid[y][x + i] = ch
+
+    def dump(self) -> str:
+        return "\n".join("".join(r).rstrip() for r in self.grid)
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def fit(s: str, w: int) -> str:
+    s = _CTRL.sub(" ", s or "")          # a modem reply can carry tabs / CRs
+    return (s[: w - 1] + "…") if len(s) > w else s.ljust(w)
+
+
+def draw(model: Model, cv) -> None:
+    model.tick += 1
+    W, H = cv.w, cv.h
+    for y in range(H):
+        cv.text(y, 0, " " * W, NORMAL)
+    if W < 80 or H < 20:
+        cv.text(0, 0, fit("Make this window at least 80×20.", W), WARN)
+        return
+    clock = datetime.now().strftime("%H:%M")
+    cv.text(0, 0, fit(" diagtui · cellular modem logging", W - 7) + clock.rjust(6) + " ", TITLE)
+    if model.pager:
+        return draw_pager(model, cv)
+    c0, c1 = 29, 18
+    c2 = W - c0 - c1 - 4
+    x0, x1, x2 = 1, 1 + c0 + 1, 1 + c0 + 1 + c1 + 1
+    top, bottom = 1, H - 4
+    vis = bottom - top - 1
+    lw = min(22, c2 // 2)
+    model.view = (lw, c2 - 2, vis)
+    m = model.modem
+    titles = [" Modems ", f" {m.short_model or m.vendor} " if m else " ",
+              f" {model.item} " if m else " "]
+    cv.text(top, 0, "╔" + "═" * c0 + "╦" + "═" * c1 + "╦" + "═" * c2 + "╗", NORMAL)
+    for x, t, cw in ((x0, titles[0], c0), (x1, titles[1], c1), (x2, titles[2], c2)):
+        cv.text(top, x + 1, fit(t, min(len(t), cw - 2)), HEAD)
+    for y in range(top + 1, bottom):
+        for x in (0, x1 - 1, x2 - 1, W - 1):
+            cv.text(y, x, "║", NORMAL)
+    cv.text(bottom, 0, "╠" + "═" * c0 + "╩" + "═" * c1 + "╩" + "═" * c2 + "╣", NORMAL)
+    cv.text(bottom + 1, 0, "║", NORMAL)
+    cv.text(bottom + 1, W - 1, "║", NORMAL)
+    cv.text(bottom + 2, 0, "╚" + "═" * (W - 2) + "╝", NORMAL)
+
+    def bar(col: int, y: int, x: int, w: int, text: str, style: int, selected: bool) -> None:
+        if selected and model.col == col:
+            cv.text(y, x, fit("►" + text, w), BAR)
+        elif selected:
+            cv.text(y, x, fit("►" + text, w), BAR_DIM)
+        else:
+            cv.text(y, x, fit(" " + text, w), style)
+
+    # column 0: modems
+    if not model.modems:
+        cv.text(top + 1, x0, fit(" No modem found.", c0), WARN)
+        cv.text(top + 2, x0, fit(" Plug one in, then F5.", c0), DIM)
+    for i, mm in enumerate(model.modems[:vis]):
+        j = model.busy(mm)
+        if j:
+            st, sty = f"{SPIN[model.tick % 4]} {_clock(time.monotonic() - j.started)}", WARN
+        elif mm.key not in model.ready:
+            st, sty = "checking", DIM
+        elif logging_running(mm):
+            st, sty = "LOGGING", OK
+        else:
+            st, sty = "ready", OK
+        label = fit(modem_label(mm), c0 - 11) + " " + st.rjust(8)
+        bar(0, top + 1 + i, x0, c0, label, sty if i != model.sel[0] else NORMAL, i == model.sel[0])
+    # column 1: what the modem has
+    if m is not None:
+        for i, it in enumerate(ITEMS):
+            badge, bsty = model.item_badge(m, it)
+            label = fit(it, c1 - 9) + badge.rjust(7)
+            bar(1, top + 1 + i, x1, c1, label, NORMAL, i == model.sel[1])
+        # column 2: actions + data, scrolling with the cursor
+        lines = model.lines()
+        model.sel[2] = min(model.sel[2], max(0, len(lines) - 1))
+        model.top2 = min(model.top2, max(0, len(lines) - vis))
+        model._scroll_to_cursor()
+        for i, ln in enumerate(lines[model.top2: model.top2 + vis]):
+            idx = model.top2 + i
+            r = ln.row
+            if r.is_action:
+                text, sty = ln.left, ACTION
+            elif ln.right is not None:
+                text, sty = fit(ln.left, lw) + " " + ln.right, r.style
+            else:
+                text, sty = ln.left, r.style
+            bar(2, top + 1 + i, x2, c2, text, sty, model.col == 2 and idx == model.sel[2])
+        above, below = model.top2, max(0, len(lines) - model.top2 - vis)
+        if above:
+            cv.text(top, x2 + c2 - 14, f" ▲ {above} more ", DIM)
+        if below:
+            cv.text(bottom, x2 + c2 - 14, f" ▼ {below} more ", DIM)
+    # status line: a running job on the highlighted modem shows its progress here
+    msg = model.message
+    j = model.busy(m) if m else None
+    if j:
+        msg = f"{SPIN[model.tick % 4]} {j.what}… {_clock(time.monotonic() - j.started)}" + \
+              (f"   {j.last}" if j.last else "")
+    cv.text(bottom + 1, 2, fit(msg, W - 4), WARN if j else NORMAL)
+    draw_legend(model, cv)
+    if model.prompt:
+        draw_prompt(model, cv)
+
+
+def draw_legend(model: Model, cv) -> None:
+    x, y = 0, cv.h - 1
+    cv.text(y, 0, " " * cv.w, NORMAL)
+    for k, label in model.legend():
+        if x + len(k) + len(label) + 3 > cv.w:
+            break
+        cv.text(y, x, k, KEY)
+        cv.text(y, x + len(k), " " + label + "  ", NORMAL)
+        x += len(k) + len(label) + 3
+
+
+def draw_prompt(model: Model, cv) -> None:
+    p = model.prompt
+    W, H = cv.w, cv.h
+    if p.kind in ("confirm", "text"):     # on the status line, DOS style
+        shown = p.text + (" " + p.value + "_" if p.kind == "text" else "")
+        cv.text(H - 3, 2, fit(shown, W - 4), WARN)
+        return
+    w = max(len(p.text), *(len(lbl) for lbl, _ in p.options)) + 6
+    h = len(p.options) + 4
+    x, y = (W - w) // 2, (H - h) // 2
+    cv.text(y, x, "╔" + "═" * (w - 2) + "╗", HEAD)
+    cv.text(y + 1, x, "║" + fit(" " + p.text, w - 2) + "║", HEAD)
+    cv.text(y + 2, x, "╟" + "─" * (w - 2) + "╢", HEAD)
+    for i, (lbl, _v) in enumerate(p.options):
+        cv.text(y + 3 + i, x, "║", HEAD)
+        cv.text(y + 3 + i, x + 1, fit(("►" if i == p.sel else " ") + lbl, w - 2),
+                BAR if i == p.sel else NORMAL)
+        cv.text(y + 3 + i, x + w - 1, "║", HEAD)
+    cv.text(y + h - 1, x, "╚" + "═" * (w - 2) + "╝", HEAD)
+
+
+def draw_pager(model: Model, cv) -> None:
+    pg, W, H = model.pager, cv.w, cv.h
+    if pg.refresh:
+        pg.lines = pg.refresh()
+    model.view = (22, W - 4, H - 4)
+    cv.text(1, 0, "╔" + "═" * (W - 2) + "╗", NORMAL)
+    cv.text(1, 2, f" {pg.title} ", HEAD)
+    body = H - 4
+    for i in range(body):
+        cv.text(2 + i, 0, "║", NORMAL)
+        cv.text(2 + i, W - 1, "║", NORMAL)
+        j = pg.top + i
+        if j < len(pg.lines):
+            ln = pg.lines[j]
+            text, sty = (ln if isinstance(ln, tuple) else (ln, NORMAL))
+            cv.text(2 + i, 2, fit(text, W - 4), sty)
+    end = min(len(pg.lines), pg.top + body)
+    cv.text(H - 2, 0, "╚" + "═" * (W - 2) + "╝", NORMAL)
+    if len(pg.lines) > body:
+        cv.text(H - 2, W - 24, f" lines {pg.top + 1}-{end} of {len(pg.lines)} ", DIM)
+    draw_legend(model, cv)
+    if model.prompt:
+        draw_prompt(model, cv)
+
+
+# ── resume ───────────────────────────────────────────────────────────────────
+
+def _state_file() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(base) / "diagtui-app" / "ui.json"
+
+
+def save_place(model: Model) -> None:
+    m = model.modem
+    try:
+        p = _state_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"modem": m.key if m else None, "item": model.item,
+                                 "col": model.col, "sel2": model.sel[2], "top2": model.top2}))
+    except OSError:
+        pass
+
+
+def restore_place(model: Model) -> None:
+    try:
+        st = json.loads(_state_file().read_text())
+    except (OSError, ValueError):
+        return
+    keys = [m.key for m in model.modems]
+    if st.get("modem") in keys:
+        model.sel[0] = keys.index(st["modem"])
+    if st.get("item") in ITEMS:
+        model.sel[1] = ITEMS.index(st["item"])
+    model.col = min(int(st.get("col") or 0), 2)
+    model.sel[2], model.top2 = int(st.get("sel2") or 0), int(st.get("top2") or 0)

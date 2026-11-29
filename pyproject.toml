@@ -1,0 +1,53 @@
+[project]
+name = "diagtui"
+version = "2026.11.28"
+description = "Terminal front end for Qualcomm modem DIAG logging: find a modem, read it, pull its qdb, record logs"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+readme = "README.md"
+authors = [{ name = "Luke Jenkins" }]
+keywords = ["diag", "modem", "cellular", "baseband", "lte", "5g", "capture", "tui", "curses"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console :: Curses",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Telecommunications Industry",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Communications",
+    "Topic :: System :: Hardware",
+]
+# diagtui is a screen over these packages and owns no logic of its own.
+# Release order: diaggrok, diagmunge, diaggulp, then diagtui. The floors are set
+# at release time to the first versions that carry the functions diagtui calls
+# (modem discovery and the AT client in diagmunge, capture stats and coverage in
+# diaggrok, the capture handle in diaggulp).
+dependencies = [
+    "pyserial",
+    "diagmunge>=2026.11.28",
+    "diaggrok>=2026.11.28",
+    "diaggulp>=2026.11.28",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+diagtui = "diagtui.app:main"
+
+[project.urls]
+Homepage = "https://github.com/lukejenkins/diagtui"
+Source = "https://github.com/lukejenkins/diagtui"
+
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["diagtui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
