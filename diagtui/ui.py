@@ -28,7 +28,7 @@ from diaggrok import capture_stats
 from diaggrok.coverage import log_name
 from diagmunge import at, ports
 
-from diagtui import logging_ as lg, qdb, store
+from diagtui import census, logging_ as lg, qdb, store
 
 # ── colours (curses pair numbers; TextCanvas ignores them) ───────────────────
 NORMAL, BAR, TITLE, HEAD, OK, WARN, BAD, DIM, KEY, BAR_DIM, ACTION = range(1, 12)
@@ -53,6 +53,12 @@ Commands (they act on the highlighted modem; the bottom line shows what applies)
   F5  Rescan for modems
   F1  This help
   Q   Quit. Logging that is running keeps running.
+
+Formats the decoder doesn't know yet
+  When logging stops, diagtui checks the capture. If the modem sent records in a
+  format the decoder doesn't know yet, the Logging page says so and offers
+  "Make a report to share": counts only, safe to paste in public. Never share
+  the capture itself: it holds your cell's identity.
 
 Where things are saved
   ~/diagtui/<Vendor>_<Model>_<serial or IMEI>/<date-time>/
@@ -278,9 +284,7 @@ class Model:
 
             def work(job: Job, s=s, m=m) -> str:
                 res = lg.stop(s, on_line=lambda x: (setattr(job, "last", x), self.log(m, x)))
-                return ("Stopped for low disk, but the modem may still be logging (forced stop)"
-                        if res.get("killed") else
-                        "Stopped for low disk; the modem's logging is off")
+                return lg.stop_headline(res, "Stopped for low disk")
             self.run_job(m, why, work)
             stopped.append(m.key)
         return stopped
@@ -549,6 +553,8 @@ def rows_logging(md: Model, m: ports.Modem) -> list[Row]:
                 md.log(m, f"Capture ended by itself: {st.ended_alone}")
         if st.state == "STALLED":
             rows.append(Row("No new data for a while: the modem may be idle.", style=WARN))
+        if st.one_code and st.running:
+            rows += radio_cycle_hint(st)
         if st.file:
             rows += live_breakdown(md, m, Path(st.file), live, st.preset)
     caps = sorted(s.folder.glob("diag-*.hdlc"))
@@ -557,6 +563,71 @@ def rows_logging(md: Model, m: ports.Modem) -> list[Row]:
         rows += [Row(c.name, _mb(c.stat().st_size), opens=(lambda c=c: open_check(md, m, c)),
                      note="checked" if c.with_suffix(".check.json").exists() else "")
                  for c in caps]
+    rows += unknown_rows(md, m, s, live)
+    return rows
+
+
+def radio_cycle_hint(st: lg.Status) -> list[Row]:
+    """A single-code capture: when to make the modem read system information again."""
+    try:
+        el = (datetime.now().astimezone() - datetime.fromisoformat(st.started_at)).total_seconds()
+    except (TypeError, ValueError):
+        el = None
+    when = lg.RADIO_CYCLE_AT_S
+    if el is not None and el >= when:
+        head = f"Now ({_clock(el)} in): turn the radio off and on once."
+    else:
+        head = (f"At about {_clock(when)} in"
+                + (f" (now {_clock(el)})" if el is not None else "")
+                + ": turn the radio off and on once.")
+    return [Row(""), Row(head, style=WARN),
+            Row("  Airplane mode on, wait 10 s, off; or on the AT port AT+CFUN=4, then "
+                "AT+CFUN=1. The modem then reads the cell's system information again.",
+                style=DIM),
+            Row("  Then let it run a minute more, and Stop (X).", style=DIM)]
+
+
+def session_unknowns(s: store.Session) -> list[tuple[Path, list[census.Unknown]]]:
+    """Each checked capture of the session with the formats the decoder refused."""
+    out = []
+    for cap in sorted(s.folder.glob("diag-*.hdlc"), reverse=True):
+        try:
+            res = json.loads(cap.with_suffix(".check.json").read_text())
+        except (OSError, ValueError):
+            continue
+        us = census.unknown_versions(res)
+        if us:
+            out.append((cap, us))
+    return out
+
+
+def unknown_rows(md: Model, m: ports.Modem, s: store.Session, live: bool) -> list[Row]:
+    """The notice, the report actions, and the reports already made."""
+    found = session_unknowns(s)
+    reports = census.saved_reports(s.folder)
+    if not found and not reports:
+        return []
+    rows = [Row(""), Row("Formats the decoder doesn't know yet", style=HEAD)]
+    tools = [n for n, path in (("QCSuper", census.oracles()["qcsuper"]),
+                               ("tshark", census.oracles()["tshark"])) if path]
+    for cap, us in found:
+        rows.append(Row(f"In {cap.name}:", style=DIM))
+        rows += [Row(f"  {u.line}", style=WARN) for u in us]
+        rows.append(Row("Make a report to share",
+                        action=lambda cap=cap, us=us: cmd_census(md, m, cap, us)))
+        if tools:
+            rows.append(Row(f"Make a fuller report (adds {' and '.join(tools)})",
+                            action=lambda cap=cap, us=us: cmd_census(md, m, cap, us, True)))
+        if not live and m.role("DIAG"):
+            for code in dict.fromkeys(u.code for u in us):
+                rows.append(Row(f"Capture only {census.plain_name(code)} for a report…",
+                                action=lambda code=code: cmd_one_code(md, m, code)))
+    if reports:
+        rows.append(Row("Reports to share (Enter shows one)", style=DIM))
+        rows += [Row(r.name, _mb(r.stat().st_size),
+                     opens=lambda r=r: show_report(md, r)) for r in reports]
+    rows.append(Row("Share a report's text only, never a capture: captures hold your "
+                    "cell's identity.", style=DIM))
     return rows
 
 
@@ -806,10 +877,18 @@ def cmd_start(md: Model, m: ports.Modem) -> None:
         md.say("Already logging. X stops it.")
         return
     opts = [(label, key) for key, (label, _a) in lg.PRESETS.items()]
+    s0 = store.find_session(m)
+    codes = dict.fromkeys(u.code for _c, us in (session_unknowns(s0) if s0 else [])
+                          for u in us)
+    opts += [(f"Only {census.plain_name(c)} (0x{c:04X}), for a report", ("one", c))
+             for c in codes]
 
     def picked(preset):
         if preset is None:
             md.say("Cancelled.")
+            return
+        if isinstance(preset, tuple):
+            cmd_one_code(md, m, preset[1])
             return
         try:
             s = store.open_session(m)
@@ -830,11 +909,87 @@ def cmd_stop(md: Model, m: ports.Modem) -> None:
     _show(md, "Logging")
 
     def work(job: Job) -> str:
-        res = lg.stop(store.find_session(m),
-                      on_line=lambda x: (setattr(job, "last", x), md.log(m, x)))
-        return ("Stopped, but the modem may still be logging (forced stop)"
-                if res.get("killed") else "Logging stopped; the modem's logging is off")
+        s = store.find_session(m)
+        cap = (lg.current(s) or {}).get("file")
+        res = lg.stop(s, on_line=lambda x: (setattr(job, "last", x), md.log(m, x)))
+        head = lg.stop_headline(res)
+        return head + check_after_stop(md, m, job, Path(cap) if cap else None)
     md.run_job(m, "Stopping logging, switching the modem's logging back off", work)
+
+
+def check_after_stop(md: Model, m: ports.Modem, job: Job, cap: Path | None) -> str:
+    """Check the capture that just stopped, to notice formats the decoder
+    refuses. Returns text to add to the stop's result line; a failed check
+    never hides the stop's own result."""
+    from diagtui import check
+    if cap is None or not cap.is_file() or not cap.stat().st_size:
+        return ""
+    job.last = "checking the capture"
+    try:
+        res = check.run(cap, on_line=lambda x: setattr(job, "last", x))
+    except Exception as exc:              # the stop worked; say so even if this did not
+        md.log(m, f"Capture check failed: {exc}")
+        return "; the capture check failed (Enter on the capture retries it)"
+    us = census.unknown_versions(res)
+    for u in us:
+        md.log(m, u.line)
+    if not us:
+        return ""
+    return (f"; {len(us)} kind(s) of record in a format the decoder doesn't know yet "
+            "(see the Logging page)")
+
+
+def cmd_census(md: Model, m: ports.Modem, cap: Path, us: list, fuller: bool = False) -> None:
+    """Make the counts-only report(s) for a capture's flagged formats."""
+    if not _guard(md, m, ""):
+        return
+    if logging_running(m) and lg.current(store.find_session(m)).get("file") == str(cap):
+        md.say("This capture is still being written. Stop logging (X) first.")
+        return
+
+    def work(job: Job) -> str:
+        def line(x: str) -> None:
+            job.last = x
+        reps = census.make_reports(cap, us, cap.parent, fuller, on_line=line)
+        for r in reps:
+            md.log(m, f"Report saved: {r.path.name}"
+                   + (f" (with {' and '.join(r.extras)})" if r.extras else ""))
+            for why in r.skipped:
+                md.log(m, f"Report: left out {why}")
+        if reps:
+            show_report(md, reps[0].path)
+        names = ", ".join(r.path.name for r in reps)
+        return f"Report saved: {names}. Paste its text; never the capture"
+    md.run_job(m, "Making a report to share", work)
+
+
+def show_report(md: Model, path: Path) -> None:
+    """The report screen: what to paste, what never to share, then the report."""
+    caps = sorted(path.parent.glob("diag-*.hdlc"))
+    name = "the capture files (diag-….hdlc)" if len(caps) != 1 else caps[0].name
+    lines = census.share_lines(path, name)
+    styled = [(ln, HEAD if i == 0 else WARN if ln.startswith(("Do not", "  they hold"))
+               else NORMAL) for i, ln in enumerate(lines)]
+    md.pager = Pager(f"Report to share · {path.name}", styled,
+                     refresh=lambda: census.wrap(styled, md.view[1]))
+
+
+def cmd_one_code(md: Model, m: ports.Modem, code: int) -> None:
+    """Start a capture of one log code, for a report."""
+    if not _guard(md, m, "DIAG"):
+        return
+    if logging_running(m):
+        md.say("Already logging. X stops it.")
+        return
+    name = census.plain_name(code)
+    try:
+        s = store.open_session(m)
+        rec = lg.start(m, s, None, log_code=code, label=f"Only {name} (0x{code:04X})")
+        _show(md, "Logging")
+        md.say(f"Logging started: {rec['label']}. At about "
+               f"{_clock(lg.RADIO_CYCLE_AT_S)} in, turn the radio off and on.", m)
+    except lg.LoggingError as exc:
+        md.say(f"Could not start logging: {exc}", m)
 
 
 def cmd_qdb(md: Model, m: ports.Modem) -> None:
@@ -1053,9 +1208,9 @@ def draw_prompt(model: Model, cv) -> None:
 
 def draw_pager(model: Model, cv) -> None:
     pg, W, H = model.pager, cv.w, cv.h
+    model.view = (22, W - 4, H - 4)
     if pg.refresh:
         pg.lines = pg.refresh()
-    model.view = (22, W - 4, H - 4)
     cv.text(1, 0, "╔" + "═" * (W - 2) + "╗", NORMAL)
     cv.text(1, 2, f" {pg.title} ", HEAD)
     body = H - 4

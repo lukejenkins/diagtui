@@ -31,6 +31,8 @@ DISARM = list(diaggulp.CAPTURE_DISARM)
 #: LTE-only EG25-G does not have.
 SKIP_UNSUPPORTED = "--skip-unsupported-log-codes"
 STOP_TIMEOUT_S = diaggulp.CAPTURE_STOP_TIMEOUT_S
+#: Turns diaggulp's percentage disk floor off; diagtui applies its own.
+NO_DISKFLOOR = ["--min-free-pct", "0"]
 STALL_S = 10.0
 
 #: What the user picks: the shared capture presets (``diagmunge.presets``), each
@@ -113,23 +115,58 @@ def current(s: Session) -> dict | None:
         return None
 
 
-def start(m: Modem, s: Session, preset: str) -> dict:
+#: The single-code capture for a census report: only that log code, and none of
+#: the other planes diaggulp arms by default (F3 text, QSH trace and metrics,
+#: events), so the capture is that code's records and little else.
+ONE_CODE_PLANES_OFF = ["--no-ext-msg-f3", "--no-qsh-trace", "--no-qsh-enable",
+                       "--no-events-enable"]
+#: When to cycle the radio in a single-code capture: by then the modem has
+#: settled, and the cycle makes it read the cell's system information again.
+RADIO_CYCLE_AT_S = 120
+
+
+def one_code_args(code: int) -> list[str]:
+    """diaggulp options for a capture of ``code`` alone. No skip of unsupported
+    codes: a modem that does not offer this code should refuse, loudly."""
+    return ["--log-code", f"0x{code:04X}", *ONE_CODE_PLANES_OFF]
+
+
+def start(m: Modem, s: Session, preset: str | None, log_code: int | None = None,
+          label: str | None = None) -> dict:
+    """Start a capture of ``preset``, or (with ``log_code``) of that one code."""
     cur = current(s)
     if cur and alive(cur.get("pid")):
         raise LoggingError("a capture is already running for this modem")
     diag = m.role("DIAG")
     if diag is None:
         raise LoggingError("this modem has no DIAG port that answered")
-    label = PRESETS[preset][0]
-    # Ask the preset data, not the argv: diagtui passes only the preset's name,
-    # so no "--log-code" appears here to look for.
-    args = [SKIP_UNSUPPORTED] if CAPTURE_PRESETS[preset].log_codes else []
-    out = s.folder / f"diag-{now_stamp()}-{preset}.hdlc"
+    if log_code is not None:
+        preset, args = None, one_code_args(log_code)
+        label = label or f"Only log 0x{log_code:04X}"
+        out = s.folder / f"diag-{now_stamp()}-0x{log_code:04X}.hdlc"
+    else:
+        label = PRESETS[preset][0]
+        # Ask the preset data, not the argv: diagtui passes only the preset's name,
+        # so no "--log-code" appears here to look for.
+        args = [SKIP_UNSUPPORTED] if CAPTURE_PRESETS[preset].log_codes else []
+        out = s.folder / f"diag-{now_stamp()}-{preset}.hdlc"
+    o = disk_outlook(s.folder, None)
+    if o is not None and o.level == "floor":
+        raise LoggingError(f"only {o.free / 2**30:.1f} GB free on the session's disk, "
+                           f"below the {disk_floor() / 2**30:.1f} GB floor "
+                           "(DIAGTUI_DISK_FLOOR_GB)")
+    # diagtui owns the disk floor: it refuses here and stops a running capture at
+    # the floor. diaggulp's own floor is a percentage (5 % of a 460 GB volume is
+    # 23 GB), so it refused captures diagtui had offered.
+    args += NO_DISKFLOOR
     nmea = m.role("NMEA")
     args += ["--nmea-port", nmea.node] if nmea and preset == "gnss" else ["--no-nmea"]
+    meta = {"label": label}
+    if log_code is not None:
+        meta["one_code"] = f"0x{log_code:04X}"
     cap = diaggulp.start_capture(diag.node, out, state_path=_state_path(s),
                                  preset=preset, args=args, cmd=diaggulp_cmd(),
-                                 meta={"label": label})
+                                 meta=meta)
     s.update(last_capture=cap.record)
     return cap.record
 
@@ -146,6 +183,8 @@ class Status:
     log_tail: str = ""
     preset: str = ""
     ended_alone: str = ""   # diaggulp exited without a Stop: its last error line
+    one_code: str = ""      # a single-code capture for a report: the code, "0xB0C0"
+    started_at: str = ""    # ISO time the capture started
 
 
 def _tail(path: str | None, n: int = 6) -> str:
@@ -183,11 +222,14 @@ def status(s: Session, prev: tuple[float, int] | None = None) -> tuple[Status, t
     else:
         state = "STOPPED"
     ended = ""
-    if not running and "stopped_at" not in cur:
+    # stopping_at: a Stop was sent and diaggulp exited before stopped_at was
+    # written. That is our stop, not a capture that ended by itself.
+    if not running and "stopped_at" not in cur and "stopping_at" not in cur:
         ended = (failure_line(_tail(cur.get("log"), 40))
                  or "diaggulp ended without a Stop; its log says why")
     return (Status(running, state, size, rate, age, cur.get("label", ""), cur["file"],
-                   _tail(cur.get("log")), cur.get("preset", ""), ended), (now, size))
+                   _tail(cur.get("log")), cur.get("preset") or "", ended,
+                   cur.get("one_code") or "", cur.get("started_at") or ""), (now, size))
 
 
 def stop(s: Session, on_line=None) -> dict:
@@ -202,6 +244,34 @@ def stop(s: Session, on_line=None) -> dict:
     for ln in lines:
         emit(ln)
     return {**got, "disarm_lines": lines}
+
+
+#: Disarm verdicts that leave the modem logging, or say nothing about it.
+_LEFT_ON = {"still-flowing", "unknown", "not-verified", "error"}
+
+
+def stop_headline(res: dict, why: str = "Logging stopped") -> str:
+    """The one-line result of a stop, no stronger than the teardown report.
+
+    "the modem's logging is off" only when every disarm was seen to work. A
+    disarm the modem ACKed while nothing was flowing is ``unverified``: the
+    command went through, but the stop of the flow could not be seen."""
+    if res.get("killed"):
+        return f"{why}, but the modem may still be logging (forced stop)"
+    rep = res.get("report")
+    if not rep:
+        return f"{why}; no teardown report, so the modem's logging is not confirmed off"
+    verdicts = {k: (rep.get("logs") or {}).get(k, {}).get("verdict")
+                for k in ("log", "events")}
+    verdicts["f3"] = (rep.get("f3") or {}).get("verdict")
+    if (rep.get("logs") or {}).get("error"):
+        verdicts["log"] = "error"
+    left = [k for k, v in verdicts.items() if v in _LEFT_ON]
+    if left:
+        return f"{why}, but the modem may still be logging ({', '.join(left)} not turned off)"
+    if "unverified" in verdicts.values():
+        return f"{why}; the modem's logging was turned off (not verifiable: the modem was idle)"
+    return f"{why}; the modem's logging is off"
 
 
 def report_lines(report: dict | None) -> list[str]:

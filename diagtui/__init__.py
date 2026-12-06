@@ -5,4 +5,6 @@ the diag* support packages installed into its venv (diagmunge, diaggrok). It mus
 never import anything from the repository it sits in by path
 (tests/test_diagtui_isolation.py enforces that).
 """
-__version__ = "0.1.0"
+#: The one copy of the version. pyproject.toml reads it (dynamic), so bump it
+#: here at release time and nowhere else.
+__version__ = "2026.11.28"

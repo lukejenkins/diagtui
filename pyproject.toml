@@ -1,6 +1,6 @@
 [project]
 name = "diagtui"
-version = "2026.11.28"
+dynamic = ["version"]
 description = "Terminal front end for Qualcomm modem DIAG logging: find a modem, read it, pull its qdb, record logs"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -22,12 +22,12 @@ classifiers = [
 # diagtui is a screen over these packages and owns no logic of its own.
 # Release order: diaggrok, diagmunge, diaggulp, then diagtui. The floors are set
 # at release time to the first versions that carry the functions diagtui calls
-# (modem discovery and the AT client in diagmunge, capture stats and coverage in
-# diaggrok, the capture handle in diaggulp).
+# (modem discovery and the AT client in diagmunge, capture stats, coverage and
+# census in diaggrok, the capture handle in diaggulp).
 dependencies = [
     "pyserial",
     "diagmunge>=2026.11.28",
-    "diaggrok>=2026.11.28",
+    "diaggrok>=2026.12.5.1",
     "diaggulp>=2026.11.28",
 ]
 
@@ -40,6 +40,7 @@ diagtui = "diagtui.app:main"
 [project.urls]
 Homepage = "https://github.com/lukejenkins/diagtui"
 Source = "https://github.com/lukejenkins/diagtui"
+Changelog = "https://github.com/lukejenkins/diagtui/releases"
 
 [build-system]
 requires = ["setuptools>=77.0"]
@@ -51,3 +52,8 @@ packages = ["diagtui"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.setuptools.dynamic]
+# One copy of the version, in diagtui/__init__.py, so the attribute and the
+# package metadata cannot drift apart.
+version = {attr = "diagtui.__version__"}

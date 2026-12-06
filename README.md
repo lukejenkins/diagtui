@@ -6,6 +6,8 @@ A terminal app for people who know cellular modems: pick a modem plugged into
 this computer, read its details, download its qdb, and record DIAG logs while
 you reproduce a problem.
 
+![diagtui recording DIAG logs: size, rate, free disk, and the busiest log codes as they arrive](https://raw.githubusercontent.com/lukejenkins/diagtui/main/img/06-logging-live.png)
+
 diagtui is only a screen. Everything it does is an ordinary Python function in
 the `diagmunge`, `diaggrok` and `diaggulp` packages, which a script can call
 directly without diagtui.
@@ -37,7 +39,18 @@ group that owns the serial devices (`dialout` on most Linux systems).
   off and checked. While logging, it shows the data rate, free disk space and the
   time left, and it stops a capture before the disk fills.
 - **Checks a finished capture**: which log codes and versions it holds, and
-  which of them the installed decoders can read.
+  which of them the installed decoders can read. This runs by itself when
+  logging stops.
+- **Makes a report to share** when a capture holds records in a format the
+  decoder doesn't know yet (`LTE RRC messages (0xB0C0): 4,812 records in a
+  format the decoder doesn't know yet (version 0x06)`). The report is
+  `diaggrok.census` output, counts only, with its identity gate and self-check
+  always on, saved as `census-<code>-v<version>.txt` in the session folder:
+  paste its text, never the capture. If QCSuper or tshark is installed, a fuller
+  report adds them; diagtui converts the capture for QCSuper itself. A capture
+  of that one log code (no debug messages, QSH or events) is offered too, with a
+  reminder to turn the radio off and on about two minutes in, so the modem reads
+  the cell's system information again.
 
 Everything is saved under `~/diagtui/<Vendor>_<Model>_<serial>/<session>/`
 (set `DIAGTUI_HOME` to change it), including an activity log of what was done.
@@ -48,6 +61,16 @@ A dark, keyboard-only screen in the style of an old DOS utility: arrow keys,
 Enter, Esc and letter keys; one tree from modems to what each modem has; the
 commands on the bottom line. Nothing asks a question away from the cursor, and
 slow work shows its progress in place.
+
+![The modem list: three modems found, each checked and ready](https://raw.githubusercontent.com/lukejenkins/diagtui/main/img/01-modems.png)
+
+After a capture stops, diagtui checks it and says in plain words when the modem
+sent records in a format the decoder doesn't know yet, with the report to share
+one keypress away:
+
+![A stopped capture with a format the decoder doesn't know yet, and the report actions](https://raw.githubusercontent.com/lukejenkins/diagtui/main/img/10-unknown-format.png)
+
+The screenshots show diagtui's real screen with made-up modems, SIM and cell.
 
 ## Tests
 
