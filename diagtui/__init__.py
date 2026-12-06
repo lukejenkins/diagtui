@@ -7,4 +7,4 @@ never import anything from the repository it sits in by path
 """
 #: The one copy of the version. pyproject.toml reads it (dynamic), so bump it
 #: here at release time and nowhere else.
-__version__ = "2026.11.28"
+__version__ = "2026.12.6"
