@@ -20,6 +20,9 @@ diagtui            # open the screen
 diagtui --resume   # reopen the modem and item you were on
 ```
 
+To upgrade, run `pip install --upgrade diagtui`. What changed in each version is on the
+[releases page](https://github.com/lukejenkins/diagtui/releases).
+
 It needs Python 3.11 or newer and runs on Linux. macOS support, through a DIAG
 serial bridge, has not been tried on a real Mac yet. Reading a modem's ports usually needs root or membership of the
 group that owns the serial devices (`dialout` on most Linux systems).
