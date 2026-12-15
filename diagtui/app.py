@@ -19,6 +19,8 @@ KEYMAP = {
     27: "ESC", curses.KEY_PPAGE: "PGUP", curses.KEY_NPAGE: "PGDN",
     curses.KEY_F1: "F1", curses.KEY_F5: "F5",
     curses.KEY_BACKSPACE: "BS", 127: "BS", 8: "BS",
+    # windows-curses: the keypad's Enter is its own key code
+    **({curses.PADENTER: "ENTER"} if hasattr(curses, "PADENTER") else {}),
 }
 
 

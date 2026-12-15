@@ -8,16 +8,6 @@ Licensed under the Apache License, Version 2.0. See the LICENSE file
 for the full license text.
 
 ------------------------------------------------------------------------
-Acknowledgements
-------------------------------------------------------------------------
-
-Host-side DIAG capture and decoding was pioneered by projects
-including QCSuper and SCAT. diagtui does not incorporate their code; it
-is a screen over the diaggrok, diagmunge and diaggulp packages, which
-stand on the reverse-engineering and documentation those projects
-contributed to the community.
-
-------------------------------------------------------------------------
 Dependencies
 ------------------------------------------------------------------------
 

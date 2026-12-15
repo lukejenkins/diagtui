@@ -2,8 +2,10 @@
 counts-only report to share, the optional QCSuper / tshark run, and the
 single-code capture.
 
-The capture is synthetic diaggulp-style HDLC: LTE RRC (0xB0C0) records at
-version 0x06, which diaggrok refuses. Its cell identities are made up.
+The capture is synthetic diaggulp-style HDLC: LTE RRC (0xB0C0) records at a
+version diaggrok refuses (``VER``, picked from the registry at import time: the
+first fixed choice, 0x06, was taught to diaggrok later by its own census
+report). Its cell identities are made up.
 """
 from __future__ import annotations
 
@@ -24,6 +26,10 @@ from diagmunge import ports
 from diagtui import census, check, logging_ as lg, store, ui
 
 PCI, EARFCN = 7, 100
+#: An 0xB0C0 wire version diaggrok does not declare, so every record is refused.
+VER = next(v for v in range(3, 0x100) if v not in registry.declared_versions(0xB0C0))
+VHEX = f"0x{VER:02x}"
+REPORT = f"census-0xB0C0-v{VER:02X}.txt"
 
 
 @pytest.fixture(autouse=True)
@@ -58,23 +64,23 @@ def _b0c0(version: int, ct: int, pdu: bytes, earfcn: int = EARFCN) -> bytes:
             + bytes([ct]) + b"\x00" * 4 + struct.pack("<H", len(pdu)) + pdu)
 
 
-V6_RECORDS = 43
+N_RECORDS = 43
 
 
 def _capture(folder, name="diag-20261205-120000-signalling.hdlc", earfcn=EARFCN):
     folder.mkdir(parents=True, exist_ok=True)
     out = bytearray(b"\x7e")
-    for i in range(V6_RECORDS):
+    for i in range(N_RECORDS):
         out += _frame(0xB0C0, 1000 + i,
-                      _b0c0(0x06, 2 + i % 3, bytes([0x40, i, 0x02, 0x11]), earfcn))
+                      _b0c0(VER, 2 + i % 3, bytes([0x40, i, 0x02, 0x11]), earfcn))
     cap = folder / name
     cap.write_bytes(bytes(out))
     return cap
 
 
-def test_diaggrok_refuses_version_6_the_premise():
-    assert 0x06 not in registry.declared_versions(0xB0C0)
-    assert registry.parse(0xB0C0, 0, _b0c0(0x06, 2, b"\x40\x00\x02\x11")) is None
+def test_diaggrok_refuses_the_test_version_the_premise():
+    assert VER not in registry.declared_versions(0xB0C0)
+    assert registry.parse(0xB0C0, 0, _b0c0(VER, 2, b"\x40\x00\x02\x11")) is None
 
 
 # ── the notice ───────────────────────────────────────────────────────────────
@@ -82,10 +88,10 @@ def test_diaggrok_refuses_version_6_the_premise():
 def test_the_capture_check_flags_the_refused_version_in_plain_words(tmp_path):
     cap = _capture(tmp_path)
     us = census.unknown_versions(check.run(cap))
-    assert us == [census.Unknown(0xB0C0, 0x06, V6_RECORDS)]
-    assert us[0].line == (f"LTE RRC messages (0xB0C0): {V6_RECORDS:,} records in a format "
-                          "the decoder doesn't know yet (version 0x06)")
-    assert us[0].report_name == "census-0xB0C0-v06.txt"
+    assert us == [census.Unknown(0xB0C0, VER, N_RECORDS)]
+    assert us[0].line == (f"LTE RRC messages (0xB0C0): {N_RECORDS:,} records in a format "
+                          f"the decoder doesn't know yet (version {VHEX})")
+    assert us[0].report_name == REPORT
 
 
 def test_only_refused_pairs_of_byte0_versioned_codes_are_flagged(monkeypatch):
@@ -114,17 +120,17 @@ def test_only_refused_pairs_of_byte0_versioned_codes_are_flagged(monkeypatch):
 
 def test_the_report_is_exactly_what_the_diagcensus_cli_prints(tmp_path, capsys):
     cap = _capture(tmp_path)
-    reps = census.make_reports(cap, [census.Unknown(0xB0C0, 6, V6_RECORDS)], tmp_path)
-    assert [r.path.name for r in reps] == ["census-0xB0C0-v06.txt"]
+    reps = census.make_reports(cap, [census.Unknown(0xB0C0, VER, N_RECORDS)], tmp_path)
+    assert [r.path.name for r in reps] == [REPORT]
     assert reps[0].path.parent == tmp_path and reps[0].extras == []
-    dc.main([str(cap), "--code", "0xB0C0", "--version", "0x06", "--self-check"])
+    dc.main([str(cap), "--code", "0xB0C0", "--version", VHEX, "--self-check"])
     assert reps[0].path.read_text() == capsys.readouterr().out
-    assert "## v=0x06 n=43" in reps[0].path.read_text()
+    assert f"## v={VHEX} n=43" in reps[0].path.read_text()
 
 
 def test_the_report_holds_no_identity_value(tmp_path):
     cap = _capture(tmp_path)
-    text, _w = census.report_text(cap, 0xB0C0, 0x06)
+    text, _w = census.report_text(cap, 0xB0C0, VER)
     # shares, offsets and header lengths are structural, as in census's own check
     counted = re.sub(r"pct=\d+(?:\.\d+)?|@\d+|hdr=\d+", " ", text)
     nums = {int(x) for x in re.findall(r"(?<![0-9A-Za-z])\d+(?![0-9A-Za-z])", counted)}
@@ -136,19 +142,19 @@ def test_the_report_holds_no_identity_value(tmp_path):
 def test_the_self_check_is_always_on(tmp_path, capsys):
     """A count equal to an identity value is withheld: here the EARFCN is 43,
     the number of records, so every n=43 line must go."""
-    cap = _capture(tmp_path, earfcn=V6_RECORDS)
-    r = census.make_reports(cap, [census.Unknown(0xB0C0, 6, V6_RECORDS)], tmp_path)[0]
+    cap = _capture(tmp_path, earfcn=N_RECORDS)
+    r = census.make_reports(cap, [census.Unknown(0xB0C0, VER, N_RECORDS)], tmp_path)[0]
     text = r.path.read_text()
     assert r.withheld > 0 and "n=43" not in text
     assert text.rstrip().endswith(f"# identity gate: {r.withheld} line(s) withheld")
     assert any("held back" in ln for ln in census.share_lines(r.path))
-    dc.main([str(cap), "--code", "0xB0C0", "--version", "0x06", "--self-check"])
+    dc.main([str(cap), "--code", "0xB0C0", "--version", VHEX, "--self-check"])
     assert text == capsys.readouterr().out
 
 
 def test_the_report_screen_says_what_to_paste_and_what_never_to_share(tmp_path):
     cap = _capture(tmp_path)
-    r = census.make_reports(cap, [census.Unknown(0xB0C0, 6, V6_RECORDS)], tmp_path)[0]
+    r = census.make_reports(cap, [census.Unknown(0xB0C0, VER, N_RECORDS)], tmp_path)[0]
     lines = census.share_lines(r.path, cap.name)
     head = "\n".join(lines[:8])
     assert str(r.path) in head and f"Do not share {cap.name}" in head
@@ -184,25 +190,25 @@ def test_fuller_report_converts_hdlc_to_flat_dlf_for_qcsuper(tmp_path, monkeypat
     _stub_qcsuper(tmp_path / "bin", seen)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))       # no tshark here
     assert census.oracles() == {"qcsuper": str(tmp_path / "bin" / "qcsuper"), "tshark": None}
-    r = census.make_reports(cap, [census.Unknown(0xB0C0, 6, V6_RECORDS)], cap.parent,
+    r = census.make_reports(cap, [census.Unknown(0xB0C0, VER, N_RECORDS)], cap.parent,
                             fuller=True)[0]
     flat = list(iter_log_records(seen.read_bytes()))
-    assert len(flat) == V6_RECORDS and {c for c, _t, _p in flat} == {0xB0C0}
+    assert len(flat) == N_RECORDS and {c for c, _t, _p in flat} == {0xB0C0}
     assert r.extras == ["QCSuper"] and r.skipped == []
     text = r.path.read_text()
-    assert "qcsuper join (GSMTAP LTE RRC frames n=0):" in text
+    assert "oracle join (GSMTAP LTE RRC frames n=0):" in text
     assert "tshark" not in text
     # the converted file and the pcap went with the temporary folder
     assert sorted(p.name for p in cap.parent.iterdir()) == sorted(
-        [cap.name, "census-0xB0C0-v06.txt"] + [p.name for p in cap.parent.glob("*.check*")])
+        [cap.name, REPORT] + [p.name for p in cap.parent.glob("*.check*")])
 
 
 def test_with_no_oracle_installed_the_base_report_still_runs(tmp_path, monkeypatch):
     cap = _capture(tmp_path)
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    r = census.make_reports(cap, [census.Unknown(0xB0C0, 6, V6_RECORDS)], tmp_path,
+    r = census.make_reports(cap, [census.Unknown(0xB0C0, VER, N_RECORDS)], tmp_path,
                             fuller=True)[0]
-    assert r.extras == [] and "qcsuper join" not in r.path.read_text()
+    assert r.extras == [] and "oracle join" not in r.path.read_text()
 
 
 # ── the single-code capture ──────────────────────────────────────────────────
@@ -264,7 +270,7 @@ def test_logging_page_shows_the_notice_and_the_report_action():
     md, m, s, _cap = _model_with_checked_capture()
     text = _logging_text(md, m)
     assert "LTE RRC messages (0xB0C0): 43 records in a format the decoder doesn't know yet " \
-           "(version 0x06)" in text
+           f"(version {VHEX})" in text
     assert "▸ Make a report to share" in text
     assert "▸ Capture only LTE RRC messages for a report…" in text
     assert not re.search(r"#\d", text)                   # no issue numbers on screen
@@ -274,14 +280,14 @@ def test_make_a_report_saves_it_and_opens_the_report_screen():
     md, m, s, _cap = _model_with_checked_capture()
     row = next(r for r in ui.rows_logging(md, m) if r.label == "Make a report to share")
     row.action()
-    assert (s.folder / "census-0xB0C0-v06.txt").is_file()
-    assert md.pager and md.pager.title == "Report to share · census-0xB0C0-v06.txt"
+    assert (s.folder / REPORT).is_file()
+    assert md.pager and md.pager.title == f"Report to share · {REPORT}"
     out = ui.TextCanvas(100, 40)
     ui.draw(md, out)
     screen = out.dump()
     assert "Do not share" in screen and "# diagcensus code=0xB0C0" in screen
     assert "…" not in screen                             # wrapped, never cut off
-    assert "census-0xB0C0-v06.txt" in _logging_text(md, m)
+    assert REPORT in _logging_text(md, m)
 
 
 def test_start_picker_offers_the_single_code_capture():

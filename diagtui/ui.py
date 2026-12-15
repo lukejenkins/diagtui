@@ -206,6 +206,8 @@ class Model:
         self.prompt: Prompt | None = None
         self.pager: Pager | None = None
         self.quit = False
+        self.quit_armed = False                  # Q pressed once while a capture runs
+        self.cursor: tuple[int, int] | None = None   # screen (row, col) of the focused row
         self.rates: dict[str, tuple] = {}
         self.tails: dict[str, list] = {}         # modem key → [capture path, Tail, last poll]
         self.tick = 0
@@ -318,6 +320,9 @@ class Model:
             return self._prompt_key(k)
         if self.pager:
             return self._pager_key(k)
+        # Quitting while a capture runs takes a second Q in a row; any other key
+        # just carries on. Nothing waits on an answer.
+        armed, self.quit_armed = self.quit_armed, False
         if k in ("UP", "DOWN", "PGUP", "PGDN"):
             self._move(k)
         elif k in ("RIGHT", "ENTER"):
@@ -329,11 +334,11 @@ class Model:
         elif k == "F5":
             self.rescan()
         elif k.upper() == "Q":
-            if any(logging_running(m) for m in self.modems):
-                self.prompt = Prompt("confirm", "Logging keeps running after you quit. Quit? (Y/N)",
-                                     lambda v: setattr(self, "quit", bool(v)))
-            else:
+            if armed or not any(logging_running(m) for m in self.modems):
                 self.quit = True
+            else:
+                self.quit_armed = True
+                self.message = "Logging keeps running after you quit. Press Q again to quit."
         elif k.upper() in COMMANDS and self.modem is not None:
             COMMANDS[k.upper()](self, self.modem)
 
@@ -1081,6 +1086,7 @@ def fit(s: str, w: int) -> str:
 
 def draw(model: Model, cv) -> None:
     model.tick += 1
+    model.cursor = None
     W, H = cv.w, cv.h
     for y in range(H):
         cv.text(y, 0, " " * W, NORMAL)
@@ -1114,6 +1120,7 @@ def draw(model: Model, cv) -> None:
 
     def bar(col: int, y: int, x: int, w: int, text: str, style: int, selected: bool) -> None:
         if selected and model.col == col:
+            model.cursor = (y, x)               # where a chooser opens (draw_prompt)
             cv.text(y, x, fit("►" + text, w), BAR)
         elif selected:
             cv.text(y, x, fit("►" + text, w), BAR_DIM)
@@ -1192,9 +1199,16 @@ def draw_prompt(model: Model, cv) -> None:
         shown = p.text + (" " + p.value + "_" if p.kind == "text" else "")
         cv.text(H - 3, 2, fit(shown, W - 4), WARN)
         return
-    w = max(len(p.text), *(len(lbl) for lbl, _ in p.options)) + 6
+    w = min(W - 2, max(len(p.text), *(len(lbl) for lbl, _ in p.options)) + 6)
     h = len(p.options) + 4
-    x, y = (W - w) // 2, (H - h) // 2
+    if model.cursor and not model.pager:
+        # Open next to the cursor: under the focused row, or above it when the
+        # box would run into the status line; never past the right edge.
+        cy, cx = model.cursor
+        x = max(0, min(cx, W - w))
+        y = cy + 1 if cy + 1 + h <= H - 3 else max(1, cy - h)
+    else:
+        x, y = (W - w) // 2, (H - h) // 2
     cv.text(y, x, "╔" + "═" * (w - 2) + "╗", HEAD)
     cv.text(y + 1, x, "║" + fit(" " + p.text, w - 2) + "║", HEAD)
     cv.text(y + 2, x, "╟" + "─" * (w - 2) + "╢", HEAD)
