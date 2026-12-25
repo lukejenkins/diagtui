@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 
 from diaggrok import capture_stats, coverage
-from diaggrok.coverage import log_name
 
 
 def diaggulp_log(capture: Path) -> dict:
@@ -60,14 +59,20 @@ def planes_state(g: dict) -> dict:
     return out
 
 
+def progress(what: str, on_line):
+    """An ``on_progress`` for one pass over the capture. It shows how far the
+    pass is, in bytes of the file: ``counting frames: 59% (16.8 of 28.1 MB)``."""
+    return lambda done, total, line: on_line(
+        f"{what}: {100 * done // max(total, 1)}% ({done / 1e6:.1f} of {total / 1e6:.1f} MB)")
+
+
 def run(capture: Path, on_line=lambda x: None) -> dict:
     capture = Path(capture)
     on_line("counting frames")
-    st = capture_stats.scan_file(capture)
+    st = capture_stats.scan_file(capture, on_progress=progress("counting frames", on_line))
     on_line("asking diaggrok which log codes and versions it decodes")
     try:
-        parsers = coverage.check(capture, on_progress=lambda done, total, line: on_line(
-            f"checking decoders: {100 * done // max(total, 1)}%"))
+        parsers = coverage.check(capture, on_progress=progress("checking decoders", on_line))
         parser_error = None
         capture.with_suffix(".check.parsers.json").write_text(json.dumps(parsers, indent=1))
     except Exception as exc:              # a decoder bug must not lose the rest of the check
@@ -78,8 +83,8 @@ def run(capture: Path, on_line=lambda x: None) -> dict:
         "capture": str(capture), "bytes": capture.stat().st_size,
         "frames": st.total.count, "bad_crc": st.bad_crc, "dropped_bytes": st.dropped_bytes,
         "categories": [{"name": c.name, "count": c.count, "bytes": c.bytes} for c in cats],
-        "log_codes": [{"code": f"0x{c.key:04X}", "name": log_name(c.key), "count": c.count,
-                       "bytes": c.bytes} for c in logs],
+        "log_codes": [{"code": f"0x{c.key:04X}", "name": coverage.pair_name(c.key),
+                       "count": c.count, "bytes": c.bytes} for c in logs],
         "events": len(st.codes[capture_stats.EVENT]),
         "diaggulp": diaggulp_log(capture),
         "parsers": parsers.get("pairs", []),
@@ -87,6 +92,13 @@ def run(capture: Path, on_line=lambda x: None) -> dict:
     }
     capture.with_suffix(".check.json").write_text(json.dumps(res, indent=1))
     return res
+
+
+def version_label(p: dict) -> str:
+    """A checked pair's version in hex: ``v0x02``, ``v0x00030000`` where the code
+    keeps a u32, ``v0x02?`` when it was assumed, ``v-`` when there is none."""
+    return coverage.version_label(int(p["code"], 16), p["version"],
+                                  bool(p.get("version_assumed")))
 
 
 def report_lines(res: dict, NORMAL=0, HEAD=0, OK=0, WARN=0, BAD=0, DIM=0) -> list:
@@ -148,10 +160,10 @@ def report_lines(res: dict, NORMAL=0, HEAD=0, OK=0, WARN=0, BAD=0, DIM=0) -> lis
         bad = [p for p in pairs if p["status"] != "parsed"]
         L.append((f"Log codes and versions: {len(pairs)} pair(s), "
                   f"{len(bad)} without a working parser", WARN if bad else HEAD))
+        vw = max((len(version_label(p)) for p in pairs), default=0)
         for p in sorted(pairs, key=lambda p: (p["status"] == "parsed", -p["count"])):
-            v = "?" if p["version"] is None else p["version"]
             mark = "✓" if p["status"] == "parsed" else "✗"
-            L.append((f"  {mark} {p['code']} v{v:<4} {p['count']:>8,}  "
+            L.append((f"  {mark} {p['code']} {version_label(p):<{vw}} {p['count']:>8,}  "
                       f"{(p['name'] or '')[:44]:<44} {p['status'] if p['status'] != 'parsed' else ''}",
                       NORMAL if p["status"] == "parsed" else WARN))
     return L

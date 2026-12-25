@@ -27,8 +27,8 @@ classifiers = [
 dependencies = [
     "pyserial",
     "windows-curses; sys_platform == 'win32'",
-    "diagmunge>=2026.11.28",
-    "diaggrok>=2026.12.5.1",
+    "diagmunge>=2026.12.23",
+    "diaggrok>=2026.12.23",
     "diaggulp>=2026.11.28",
 ]
 

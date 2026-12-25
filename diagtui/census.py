@@ -90,14 +90,15 @@ class Unknown:
 
 def censusable(code: int) -> bool:
     """Can a census report on this code? diaggrok.census groups records by
-    byte 0, so only codes whose version is that byte qualify."""
+    byte 0, so only codes whose version is that byte qualify. A code the
+    registry marks version-less has no version there."""
     entry = registry.parser_info(code)
-    return entry is not None and entry.version_field == "u8"
+    return entry is not None and entry.version_field == "u8" and not entry.version_less
 
 
 def unknown_versions(check_res: dict | None) -> list[Unknown]:
     """The flagged pairs in a saved capture check (``<capture>.check.json``),
-    busiest first."""
+    busiest first. A pair with no version (``null`` in the file) is never one."""
     out = []
     for p in (check_res or {}).get("parsers") or []:
         if p.get("status") != NOT_DECODED or p.get("version_assumed"):
@@ -165,12 +166,13 @@ def make_reports(capture: Path, unknowns: list[Unknown], folder: Path, fuller: b
     QCSuper join and the tshark pass for whichever of the two is installed."""
     tools = oracles() if fuller else {"qcsuper": None, "tshark": None}
     out = []
-    for u in unknowns:
+    for i, u in enumerate(unknowns, 1):
         extras, skipped = [], []
+        nth = f"report {i} of {len(unknowns)}: " if len(unknowns) > 1 else ""
         with tempfile.TemporaryDirectory(prefix="diagtui-census-") as tmp:
             pcap = None
             if tools["qcsuper"]:
-                on_line(f"QCSuper is reading the {u.name}")
+                on_line(f"{nth}QCSuper is reading the {u.name}")
                 try:
                     pcap = qcsuper_pcap(capture, u.code, Path(tmp), tools["qcsuper"])
                     extras.append("QCSuper")
@@ -178,7 +180,7 @@ def make_reports(capture: Path, unknowns: list[Unknown], folder: Path, fuller: b
                     skipped.append(f"QCSuper: {exc}")
             if tools["tshark"]:
                 extras.append("tshark")
-            on_line(f"counting {u.name}, version 0x{u.version:02X}")
+            on_line(f"{nth}counting {u.name}, version 0x{u.version:02X}")
             text, withheld = report_text(capture, u.code, u.version, pcap,
                                          bool(tools["tshark"]))
         path = folder / u.report_name

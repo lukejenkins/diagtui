@@ -211,6 +211,19 @@ def test_with_no_oracle_installed_the_base_report_still_runs(tmp_path, monkeypat
     assert r.extras == [] and "oracle join" not in r.path.read_text()
 
 
+def test_a_fuller_batch_of_reports_counts_both_of_its_steps(tmp_path, monkeypatch):
+    # Each report says which one it is, on the slow extra step too. The
+    # tool is faked as installed, whatever this machine has.
+    monkeypatch.setattr(census, "report_text", lambda *a: ("report\n", False))
+    monkeypatch.setattr(census, "oracles", lambda: {"qcsuper": "x", "tshark": None})
+    monkeypatch.setattr(census, "qcsuper_pcap", lambda cap, code, work, exe: work / "x.pcap")
+    us = [census.Unknown(0xB0C0, 6, 5), census.Unknown(0xB0C0, 7, 9)]
+    lines: list[str] = []
+    census.make_reports(tmp_path / "cap.hdlc", us, tmp_path, fuller=True, on_line=lines.append)
+    assert [ln.split(":")[0] for ln in lines] == ["report 1 of 2"] * 2 + ["report 2 of 2"] * 2
+    assert [ln.split(": ")[1].split()[0] for ln in lines] == ["QCSuper", "counting"] * 2
+
+
 # ── the single-code capture ──────────────────────────────────────────────────
 
 def _modem():

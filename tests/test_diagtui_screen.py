@@ -151,7 +151,8 @@ def test_resume_reopens_the_modem_item_and_line():
 def test_placeholder_serial_falls_back_to_imei_for_the_folder():
     md = _model()
     simcom = md.modems[2]
-    assert store.modem_dir(simcom).name == "SIMCom_SIM8202G-M2_990000000000001"
+    assert store.modem_dir(simcom).parts[-4:] == ("SIMCom", "SIM8202G-M2", "FW1",
+                                                  "990000000000001")
 
 
 

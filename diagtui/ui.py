@@ -24,8 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from diaggrok import capture_stats
-from diaggrok.coverage import log_name
+from diaggrok import capture_stats, coverage
 from diagmunge import at, ports
 
 from diagtui import census, logging_ as lg, qdb, store
@@ -59,10 +58,15 @@ Formats the decoder doesn't know yet
   format the decoder doesn't know yet, the Logging page says so and offers
   "Make a report to share": counts only, safe to paste in public. Never share
   the capture itself: it holds your cell's identity.
+  A capture of one log code says when to turn the radio off and on. On a modem
+  this was tested on, "Turn the radio off and on now" does it once you press Y.
 
 Where things are saved
-  ~/diagtui/<Vendor>_<Model>_<serial or IMEI>/<date-time>/
+  ~/diagtui/<Vendor>/<Model>/<Firmware>/<serial or IMEI>/<date-time>/
   activity.log in that folder records everything diagtui did.
+  The qdb belongs to a firmware build, so it is kept once, in <Firmware>/qdb/,
+  for every modem on that build. A firmware update starts a new <Firmware>
+  folder; the Folder page lists a modem's sessions across all of them.
 """
 
 
@@ -187,6 +191,7 @@ class Job:
     last: str = ""                  # the latest progress line
     done: str | None = None         # final message once finished
     ended: float | None = None
+    hold: bool = False              # it puts the modem back: Q and F5 wait for it
 
 
 class Model:
@@ -203,6 +208,8 @@ class Model:
         self.top2 = 0                            # first visible line of the data column
         self.view = (22, 70, 28)                 # (label width, column width, visible lines)
         self.message = "Looking for modems…"
+        self.notice = ""                         # said once, when a scan settles
+        self.scans = 0                           # F5 during a port check starts another
         self.prompt: Prompt | None = None
         self.pager: Pager | None = None
         self.quit = False
@@ -210,6 +217,7 @@ class Model:
         self.cursor: tuple[int, int] | None = None   # screen (row, col) of the focused row
         self.rates: dict[str, tuple] = {}
         self.tails: dict[str, list] = {}         # modem key → [capture path, Tail, last poll]
+        self.radio_left_off: dict[str, tuple] = {}   # modem key → (capture, what to type)
         self.tick = 0
 
     # ── helpers ──────────────────────────────────────────────────────────────
@@ -230,15 +238,17 @@ class Model:
     def log(self, m: ports.Modem, text: str) -> None:
         s = store.find_session(m)
         if s is None:
+            if m.key not in self.ready:     # its firmware, and so its folder, is not
+                return                      # known yet: no session just for this line
             s = store.open_session(m)
         try:
             s.activity(text)
         except OSError:
             pass
 
-    def bg(self, fn) -> None:
+    def bg(self, fn, daemon: bool = True) -> None:
         if self.threads:
-            threading.Thread(target=fn, daemon=True).start()
+            threading.Thread(target=fn, daemon=daemon).start()
         else:
             fn()
 
@@ -246,9 +256,24 @@ class Model:
         j = self.jobs.get(m.key)
         return j if j and j.done is None else None
 
-    def run_job(self, m: ports.Modem, what: str, fn: Callable[[Job], str]) -> None:
-        """Run ``fn(job)`` on a thread; it returns the final message. Progress shows live."""
-        job = Job(what)
+    def held(self) -> Job | None:
+        """A running job that changes a modem and puts it back."""
+        return next((j for j in self.jobs.values() if j.hold and j.done is None), None)
+
+    def _wait_for_held(self, key: str) -> bool:
+        j = self.held()
+        if j:
+            self.message = f"{j.what}: {key} works once that is done."
+        return bool(j)
+
+    def run_job(self, m: ports.Modem, what: str, fn: Callable[[Job], str],
+                hold: bool = False) -> None:
+        """Run ``fn(job)`` on a thread; it returns the final message. Progress shows live.
+
+        ``hold``: the job changes the modem and puts it back. Q and F5 wait for
+        it, and its thread is not a daemon, so the interpreter does not exit
+        under it whatever ends the app."""
+        job = Job(what, hold=hold)
         self.jobs[m.key] = job
         self.say(f"{what}…", m)
 
@@ -260,7 +285,7 @@ class Model:
             job.ended = time.monotonic()
             job.done = f"{msg}  (took {_clock(job.ended - job.started)})"
             self.say(job.done, m)
-        self.bg(run)
+        self.bg(run, daemon=not hold)
 
     def disk_guard(self, now: float | None = None) -> list[str]:
         """Stop any capture whose disk reached the floor. Called from the
@@ -295,9 +320,13 @@ class Model:
     def rescan(self) -> None:
         self.modems = self.scan_fn()
         self.ready = set()
+        self.scans += 1
+        scan = self.scans
         self.sel[0] = min(self.sel[0], max(0, len(self.modems) - 1))
-        self.message = (f"{len(self.modems)} modem(s) found; checking their ports…"
-                        if self.modems else "No modem found on USB or PCIe. Plug one in, F5.")
+        self.message = f"{len(self.modems)} modem(s) found; checking their ports…"
+        if not self.modems:
+            self.message = self.notice or "No modem found on USB or PCIe. Plug one in, F5."
+            self.notice = ""
         busy_ports = lg_busy_ports()
         for m in self.modems:
             def one(m=m):
@@ -308,9 +337,12 @@ class Model:
                     self.probe_fn(m)
                 finally:
                     with self.lock:
-                        self.ready.add(m.key)
-                        if len(self.ready) == len(self.modems):
-                            self.message = f"{len(self.modems)} modem(s) ready."
+                        if scan == self.scans:      # not once F5 has started another scan
+                            self.ready.add(m.key)
+                            if len(self.ready) == len(self.modems):
+                                self.message = (self.notice
+                                                or f"{len(self.modems)} modem(s) ready.")
+                                self.notice = ""
             self.bg(one)
 
     # ── keys ─────────────────────────────────────────────────────────────────
@@ -332,9 +364,12 @@ class Model:
         elif k == "F1":
             self.pager = Pager("Help", HELP.splitlines())
         elif k == "F5":
-            self.rescan()
+            if not self._wait_for_held("F5"):   # a rescan asks the same AT port who it is
+                self.rescan()
         elif k.upper() == "Q":
-            if armed or not any(logging_running(m) for m in self.modems):
+            if self._wait_for_held("Q"):        # quitting now would leave the radio off
+                pass
+            elif armed or not any(logging_running(m) for m in self.modems):
                 self.quit = True
             else:
                 self.quit_armed = True
@@ -417,6 +452,10 @@ class Model:
                 done = (True,)
             elif k.upper() == "N" or k == "ESC":
                 done = (None,)
+            else:           # any other key is a no, and then does what it always does
+                self.prompt = None
+                p.on_done(None)
+                return self.key(k)
         elif p.kind == "pick":
             if k == "UP":
                 p.sel = max(0, p.sel - 1)
@@ -454,8 +493,8 @@ class Model:
         s = store.find_session(m)
         if item == "Logging" and s and logging_running(m):
             return "● LIVE", OK
-        if item == "qdb files" and s:
-            n = sum(1 for p in (s.folder / "qdb").rglob("*.qdb") if p.is_file())
+        if item == "qdb files":             # on file for its firmware, whoever pulled it
+            n = len(store.qdb_files(m))
             return (f"{n}", NORMAL) if n else ("", NORMAL)
         if item == "Notes" and s:
             n = len(s.notes())
@@ -558,8 +597,11 @@ def rows_logging(md: Model, m: ports.Modem) -> list[Row]:
                 md.log(m, f"Capture ended by itself: {st.ended_alone}")
         if st.state == "STALLED":
             rows.append(Row("No new data for a while: the modem may be idle.", style=WARN))
+        left_off = getattr(md, "radio_left_off", {}).get(m.key)
+        if left_off and left_off[0] == st.file:
+            rows.append(Row(f"⚠ {left_off[1]}", style=BAD))
         if st.one_code and st.running:
-            rows += radio_cycle_hint(st)
+            rows += radio_cycle_hint(st, md, m)
         if st.file:
             rows += live_breakdown(md, m, Path(st.file), live, st.preset)
     caps = sorted(s.folder.glob("diag-*.hdlc"))
@@ -572,8 +614,21 @@ def rows_logging(md: Model, m: ports.Modem) -> list[Row]:
     return rows
 
 
-def radio_cycle_hint(st: lg.Status) -> list[Row]:
-    """A single-code capture: when to make the modem read system information again."""
+RADIO_CYCLE_ASK = (f"Turn the radio off for {lg.RADIO_OFF_S} s and back on? "
+                   "Its connection drops meanwhile.")
+#: The action row while that question is up. Short: an action row is cut, not
+#: wrapped, and it must be whole in an 80-column window.
+RADIO_CYCLE_ASK_ROW = "Radio off and on?  Y / N"
+
+
+def radio_cycle_offered(m: ports.Modem) -> bool:
+    """Only with an AT port, and only for a model the action was tested on."""
+    return bool(m.role("AT")) and at.radio_cycle_supported(m.vendor, m.model)
+
+
+def radio_cycle_hint(st: lg.Status, md: Model, m: ports.Modem) -> list[Row]:
+    """A single-code capture: when to make the modem read system information again,
+    and the action that does it where it is offered."""
     try:
         el = (datetime.now().astimezone() - datetime.fromisoformat(st.started_at)).total_seconds()
     except (TypeError, ValueError):
@@ -585,6 +640,16 @@ def radio_cycle_hint(st: lg.Status) -> list[Row]:
         head = (f"At about {_clock(when)} in"
                 + (f" (now {_clock(el)})" if el is not None else "")
                 + ": turn the radio off and on once.")
+    if radio_cycle_offered(m):
+        # While the Y/N is up, the row under the cursor is the question too.
+        asking = md.prompt is not None and md.prompt.text == RADIO_CYCLE_ASK
+        return [Row(""), Row(head, style=WARN),
+                Row(RADIO_CYCLE_ASK_ROW if asking else "Turn the radio off and on now",
+                    action=lambda: cmd_radio_cycle(md, m)),
+                Row(f"  It asks first (Y / N), then sends AT+CFUN=4 on the AT port, waits "
+                    f"{lg.RADIO_OFF_S} s and sends AT+CFUN=1. Logging keeps running. The "
+                    "modem then reads the cell's system information again.", style=DIM),
+                Row("  Then let it run a minute more, and Stop (X).", style=DIM)]
     return [Row(""), Row(head, style=WARN),
             Row("  Airplane mode on, wait 10 s, off; or on the AT port AT+CFUN=4, then "
                 "AT+CFUN=1. The modem then reads the cell's system information again.",
@@ -656,9 +721,50 @@ def disk_rows(st: lg.Status) -> list[Row]:
     return [Row("Disk", f"{free} · full in ~{_hours(o.seconds_left)}", style=style)]
 
 
+#: The name column of the live tables. "0xB8B5 v0x00030000 " alone is 19 of it;
+#: 28 leaves "0xB0C0 v0x02 LTE_RRC_OTA_MSG" whole. A row is then 66 wide, one less
+#: than the page at 120 columns, so the words after it wrap at the gap before them.
+NAME_W = 28
+_NUMBERS_W = 9 + 9 + 12 + 6          # msgs/s, kB/s, total, share
+#: More versions than this on one code and what is read there is no version (a
+#: counter or a type number, say), with or without a parser for the code. Seen on
+#: modems: a version takes one or two values in a capture, such a field six or more.
+VERSIONS_MAX = 4
+
+
+def name_width(md: Model) -> int:
+    """NAME_W, plus what a wide window has to spare after the numbers, a trailing
+    "  no parser" and one free column, so that "  quiet" after it wraps at its gap
+    (up to 44, the capture check's name column)."""
+    spare = getattr(md, "view", (0, 0, 0))[1] - (2 + NAME_W + _NUMBERS_W + 11 + 1)
+    return NAME_W + max(0, min(spare, 44 - NAME_W))
+
+
+def pair_rows(st, now: float, n: int = 12) -> list:
+    """The ``n`` busiest (log code, version) rows of the last 10 s. A code with
+    more than VERSIONS_MAX versions is one row, keyed by the code alone and holding
+    the code's own counts, so its share of the data is not spread over a row per
+    byte value. A record with no version ("v-") is not one of them, so a code the
+    registry says has no version is its one "v-" row. Versions are never forgotten,
+    so a code that has one row keeps it."""
+    seen: dict[int, int] = {}
+    for code, version in st.log_versions:
+        if version is not None:
+            seen[code] = seen.get(code, 0) + 1
+    many = {c for c, k in seen.items() if k > VERSIONS_MAX}
+    if not many:
+        return st.top_codes(n, by="rate", kind=capture_stats.LOG_VERSION, window_s=10, now=now)
+    rows = [r for r in st.rows(capture_stats.LOG_VERSION, 10, now) if r.key[0] not in many]
+    rows += [r for r in st.rows(capture_stats.LOG, 10, now) if r.key in many]
+    rows.sort(key=lambda r: (-r.rate, -r.count, (r.key, -2) if isinstance(r.key, int) else
+                             (r.key[0], -1 if r.key[1] is None else r.key[1])))
+    return rows[:n]
+
+
 def live_breakdown(md: Model, m: ports.Modem, cap: Path, live: bool,
                    preset: str = "") -> list[Row]:
-    """What is coming in, per type and per log code, read from the capture as it grows.
+    """What is coming in, per type and per (log code, version), read from the
+    capture as it grows. A pair diaggrok has no parser for is marked.
 
     Live only: a stopped capture shows its saved check instead (rates over a file
     read in one go would be meaningless)."""
@@ -678,7 +784,8 @@ def live_breakdown(md: Model, m: ports.Modem, cap: Path, live: bool,
     if t is None or t[0] != cap:
         # start near the end: the breakdown is about what is coming in now
         start = max(0, cap.stat().st_size - (1 << 20)) if cap.exists() else 0
-        t = md.tails[m.key] = [cap, capture_stats.Tail(cap, start=start), 0.0]
+        stats = capture_stats.Stats(log_version=coverage.version_reader())
+        t = md.tails[m.key] = [cap, capture_stats.Tail(cap, stats, start=start), 0.0]
     now = time.monotonic()
     if now - t[2] >= 0.5:
         t[1].poll(now)
@@ -687,23 +794,36 @@ def live_breakdown(md: Model, m: ports.Modem, cap: Path, live: bool,
     if not st.total.count:
         return [Row(""), Row("Waiting for data…", style=DIM)]
     total = st.rates(10, now)["total"][1]
-    rows = [Row(""), Row(f"{'Coming in (last 10 s)':<26}{'msgs/s':>9}{'kB/s':>9}{'total':>12}",
-                         style=HEAD)]
+    nw = name_width(md)
+    rows = [Row(""), Row(f"{'Coming in (last 10 s)':<{nw + 2}}{'msgs/s':>9}{'kB/s':>9}"
+                         f"{'total':>12}", style=HEAD)]
     for r in sorted(st.rows("category", 10, now), key=lambda r: -r.byte_rate):
-        rows.append(Row(f"  {r.name[:24]:<24}{r.rate:>9.1f}{r.byte_rate / 1e3:>9.1f}"
+        rows.append(Row(f"  {r.name[:nw]:<{nw}}{r.rate:>9.1f}{r.byte_rate / 1e3:>9.1f}"
                         f"{r.count:>12,}"))
     rows += f3_warning(st, preset, now)
-    top = st.top_codes(12, by="rate", kind=capture_stats.LOG, window_s=10, now=now)
+    top = pair_rows(st, now)
     if top:
-        rows += [Row(""), Row(f"{'Top log codes':<26}{'msgs/s':>9}{'kB/s':>9}{'total':>12}"
-                              f"{'share':>7}", style=HEAD)]
+        rows += [Row(""), Row(f"{'Top log codes and versions':<{nw + 2}}{'msgs/s':>9}"
+                              f"{'kB/s':>9}{'total':>12}{'share':>6}", style=HEAD)]
         for r in top:
             share = r.byte_rate / max(1e-9, total) * 100
             quiet = r.last_seen is not None and now - r.last_seen > 10
-            name = f"0x{r.key:04X} {log_name(r.key)}"
-            rows.append(Row(f"  {name[:24]:<24}{r.rate:>9.1f}{r.byte_rate / 1e3:>9.1f}"
-                            f"{r.count:>12,}{share:>6.0f}%" + ("  quiet" if quiet else ""),
-                            style=WARN if share >= 50 else DIM if quiet else NORMAL))
+            if isinstance(r.key, int):      # a whole code: its version byte is no version
+                # "no parser" only when no record of the code had one
+                code, version = r.key, "v?"
+                nop = all(k in st.version_assumed for k in st.log_versions if k[0] == code)
+            else:
+                # An assumed version is a record no parser takes: the check's "no parser".
+                code, nop = r.key[0], r.key in st.version_assumed
+                version = coverage.version_label(code, r.key[1], nop)
+            name = f"0x{code:04X} {version} {coverage.pair_name(code)}"
+            rows.append(Row(f"{'✗' if nop else ' '} {name[:nw]:<{nw}}{r.rate:>9.1f}"
+                            f"{r.byte_rate / 1e3:>9.1f}{r.count:>12,}{share:>5.0f}%"
+                            + ("  no parser" if nop else "") + ("  quiet" if quiet else ""),
+                            style=WARN if nop or share >= 50 else DIM if quiet else NORMAL))
+    if st.version_errors:       # a "v?" row is the code's own count, so it holds them
+        rows.append(Row(f"{st.version_errors:,} log record(s) are in no row above, or only "
+                        "in a v? row: their version could not be read.", style=WARN))
     rows.append(Row(f"{st.total.count:,} frames since this view opened · {st.bad_crc} bad "
                     "checksum", style=DIM))
     return rows
@@ -749,7 +869,8 @@ def open_check(md: Model, m: ports.Modem, cap: Path) -> None:
 
 
 def rows_qdb(md: Model, m: ports.Modem) -> list[Row]:
-    s = store.find_session(m)
+    """The qdb on file for this modem's firmware build. The ✓ is about the build:
+    it shows for every unit on it, whichever unit did the download."""
     rows: list[Row] = []
     if m.role("DIAG"):
         rows += [Row("Download every file the modem serves", action=lambda: cmd_qdb(md, m),
@@ -757,19 +878,22 @@ def rows_qdb(md: Model, m: ports.Modem) -> list[Row]:
                  Row("Just list what it serves", action=lambda: cmd_qdb_list(md, m))]
     else:
         rows.append(Row("This modem has no DIAG port that answered.", style=DIM))
-    files = sorted(p for p in (s.folder / "qdb").rglob("*") if p.is_file()) if s else []
-    meta = (s.meta().get("qdb") or {}) if s else {}
+    files = store.qdb_files(m)
     if not files:
-        rows += [Row(""), Row("None downloaded yet.", style=DIM)]
+        rows += [Row(""), Row("None on file yet for this firmware." if m.firmware
+                              else "None on file yet for this modem.", style=DIM)]
         return rows
-    fw = (s.meta().get("modem") or {}).get("firmware") or m.firmware or "?"
-    rows += [Row(""), Row(f"Downloaded {meta.get('at', '')[11:19]} from firmware {fw}",
-                          style=HEAD)]
+    rows += [Row(""), Row(f"✓ On file for firmware {m.firmware}" if m.firmware else
+                          "✓ On file for this modem (its firmware is not known)", style=OK)]
     for p in files:
-        if p.suffix == ".qdb":
-            rows.append(Row(f"qdb {p.stem[:8]}…", _mb(p.stat().st_size), note=p.name))
-        elif p.name != "pull.log":
-            rows.append(Row(p.name, _mb(p.stat().st_size)))
+        rows.append(Row(f"qdb {p.stem[:8]}…", _mb(p.stat().st_size), note=p.name))
+        src = store.qdb_source(p)
+        if src.get("unit"):
+            who = ("this modem" if src["unit"] == store.unit_tag(m)
+                   else f"another modem ({src['unit']})")
+            rows.append(Row("", f"downloaded {str(src.get('at', ''))[:19].replace('T', ' ')} "
+                                f"from {who}", style=DIM))
+    rows += [Row(""), Row(f"Kept in {store.qdb_dir(m)}", style=DIM)]
     return rows
 
 
@@ -809,11 +933,19 @@ def rows_activity(md: Model, m: ports.Modem) -> list[Row]:
 
 
 def rows_folder(md: Model, m: ports.Modem) -> list[Row]:
+    """The session's files, then every session of this unit across firmware builds."""
     s = store.find_session(m)
-    if not s:
-        return [Row("Nothing saved yet for this modem today.", style=DIM)]
-    return [Row(str(s.folder), style=HEAD)] + [
-        Row(str(p.relative_to(s.folder)), _mb(p.stat().st_size)) for p in s.files()]
+    rows = [Row(str(s.folder), style=HEAD)] + [
+        Row(str(p.relative_to(s.folder)), _mb(p.stat().st_size)) for p in s.files()
+    ] if s else [Row("Nothing saved yet for this modem today.", style=DIM)]
+    past = store.history(m)
+    if past:
+        rows += [Row(""), Row("This modem's sessions, newest first", style=HEAD)]
+        rows += [Row(f"{p.name}  " + ("not yet moved to its firmware folder" if not fw else
+                                      "firmware not known" if fw == store.UNKNOWN_FW
+                                      else f"firmware {fw}")
+                     + ("   this session" if s and p == s.folder else "")) for p, fw in past]
+    return rows
 
 
 ROWS = {"Details": rows_details, "Logging": rows_logging, "qdb files": rows_qdb,
@@ -833,7 +965,9 @@ def logging_running(m: ports.Modem) -> bool:
 
 def lg_busy_ports() -> set[str]:
     out, root = set(), store.home()
-    for cap in (root.glob("*/*/capture.json") if root.exists() else []):
+    # <Vendor>/<Model>/<Firmware>/<unit>/<session>, and the flat folders of earlier builds
+    for cap in ([*root.glob("*/*/*/*/*/capture.json"), *root.glob("*/*/capture.json")]
+                if root.exists() else []):
         try:
             rec = json.loads(cap.read_text())
         except (OSError, ValueError):
@@ -870,7 +1004,8 @@ def cmd_read(md: Model, m: ports.Modem) -> None:
 
     def work(job: Job) -> str:
         s = store.open_session(m)
-        store.read_info(m, s, on_progress=lambda done, total, line: setattr(job, "last", line))
+        store.read_info(m, s, on_progress=lambda done, total, line: setattr(
+            job, "last", f"{done} of {total}: {line}"))
         return "Details read and saved"
     md.run_job(m, "Reading modem + SIM details", work)
 
@@ -997,6 +1132,77 @@ def cmd_one_code(md: Model, m: ports.Modem, code: int) -> None:
         md.say(f"Could not start logging: {exc}", m)
 
 
+def _radio_cycle_ready(md: Model, m: ports.Modem) -> bool:
+    """Asked before the question and again at the Y: the question does not hold
+    the screen, so the capture can end, or another job start, while it is up."""
+    if not _guard(md, m, "AT"):
+        return False
+    if not radio_cycle_offered(m):
+        md.say("Turning the radio off and on from here has not been tested on this model.")
+        return False
+    s = store.find_session(m)
+    st = lg.status(s)[0] if s else None
+    if not (st and st.one_code and st.running):
+        md.say("No capture of one log code is running: nothing was sent to the modem.")
+        return False
+    return True
+
+
+def cmd_radio_cycle(md: Model, m: ports.Modem) -> None:
+    """Turn the radio off and back on over the AT port, after a Y. It is
+    the one action here that changes the modem over AT. The capture keeps running."""
+    if not _radio_cycle_ready(md, m):
+        return
+    port = m.role("AT")
+
+    def note(text: str) -> None:            # a line that cannot be written never
+        try:                                # stops the put-back
+            md.log(m, text)
+        except Exception:
+            pass
+
+    def send(ser, cmd: str, timeout: float = 3.0):
+        # Logged as it goes, not at the end: if diagtui is killed while the radio
+        # is off, activity.log still says what was sent.
+        note(f"  sending {cmd}")
+        try:
+            ok, lines = at.command(ser, cmd, timeout=timeout)
+        except Exception as exc:
+            note(f"  {cmd}: (port error: {exc})")
+            raise
+        note(f"  {cmd}: " + " | ".join(lines + (["OK"] if ok else [])))
+        return ok, lines
+
+    def work(job: Job) -> str:
+        s = store.find_session(m)
+        cap = (lg.current(s) or {}).get("file") if s else None
+        try:
+            ser = ports.open_port(port.node)
+        except OSError as exc:              # locked by another program, or gone
+            return (f"Radio off and on failed: could not open {port.node} ({exc}). "
+                    "Nothing was sent to the modem")
+        try:
+            res = at.radio_cycle(ser, lg.RADIO_OFF_S, run=send,
+                                 on_progress=lambda x: setattr(job, "last", x))
+        finally:
+            ports.close(ser)
+        if res["fix"]:                      # stays on the Logging page while it is true
+            md.radio_left_off[m.key] = (cap, f"{datetime.now():%H:%M:%S}  {res['message']}. "
+                                        "In diagtui: Ports, Enter on the AT port, Interactive "
+                                        "AT terminal.")
+        elif res["after"] == "1":           # the modem itself says the radio is on
+            md.radio_left_off.pop(m.key, None)
+        return res["message"] if res["ok"] else f"Radio off and on failed. {res['message']}"
+
+    def answered(yes) -> None:
+        if not yes:
+            md.say("Radio left as it is: nothing was sent to the modem.")
+        elif _radio_cycle_ready(md, m):
+            _show(md, "Logging")            # the progress line is at the top of the page
+            md.run_job(m, "Turning the radio off and on", work, hold=True)
+    md.prompt = Prompt("confirm", RADIO_CYCLE_ASK, answered)
+
+
 def cmd_qdb(md: Model, m: ports.Modem) -> None:
     if not _guard(md, m, "DIAG"):
         return
@@ -1011,7 +1217,8 @@ def cmd_qdb(md: Model, m: ports.Modem) -> None:
         def line(x: str) -> None:
             job.last = x
             md.log(m, x)
-        rc = qdb.pull_all(m, s, on_line=line)
+        # The screen shows the plain line; activity.log keeps the raw one under it.
+        rc = qdb.pull_all(m, s, on_line=line, on_raw=lambda x: md.log(m, f"  raw: {x}"))
         s.update(qdb={**(s.meta().get("qdb") or {}),
                       "at": datetime.now().isoformat(timespec="seconds")})
         return "qdb downloaded" if rc == 0 else f"qdb download failed (exit {rc}); see Activity"
@@ -1030,13 +1237,17 @@ def cmd_qdb_list(md: Model, m: ports.Modem) -> None:
         def line(x: str) -> None:
             job.last = x
             md.log(m, x)
-        rc = qdb.list_files(m, on_line=line)
+        rc = qdb.list_files(m, on_line=line, on_raw=lambda x: md.log(m, f"  raw: {x}"))
         return "Listed what the modem serves (see Activity)" if rc == 0 else \
             f"Listing failed (exit {rc}); see Activity"
     md.run_job(m, "Asking the modem what files it serves", work)
 
 
 def cmd_note(md: Model, m: ports.Modem) -> None:
+    if m.key not in md.ready:       # its firmware, and so its folder, is not known yet
+        md.say("Still checking this modem's ports, one moment…")
+        return
+
     def saved(text):
         if text:
             store.open_session(m).note(text)
@@ -1049,6 +1260,9 @@ COMMANDS = {"R": cmd_read, "S": cmd_start, "X": cmd_stop, "D": cmd_qdb, "N": cmd
 
 def open_port_tools(md: Model, m: ports.Modem, p: ports.Port) -> None:
     """Enter on a port: its tools (filled in by diagtui.porttools once that lands)."""
+    if m.key not in md.ready:       # as for a note: where it is filed is not known yet
+        md.say("Still checking this modem's ports, one moment…")
+        return
     try:
         from diagtui import porttools
     except ImportError:

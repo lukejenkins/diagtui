@@ -139,6 +139,9 @@ def test_quit_with_nothing_running_is_immediate(monkeypatch):
     assert md.quit
 
 
-def test_no_y_n_prompt_is_left_in_the_ui():
+def test_quitting_asks_no_y_n():
+    # The one Y/N in the UI (the radio action) is asked on the row the
+    # cursor is on and gives the keyboard back on any other key; that is pinned in
+    # test_diagtui_radio_cycle_8657.py. Nothing in Model.key asks one.
     import inspect
     assert '"confirm"' not in inspect.getsource(ui.Model.key)

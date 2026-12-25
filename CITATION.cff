@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+title: diagtui
+abstract: "Terminal front end for cellular modem DIAG logging"
+authors:
+  - family-names: Jenkins
+    given-names: Wm. Luke
+    orcid: https://orcid.org/0009-0005-4339-9255
+repository-code: https://github.com/lukejenkins/diagtui
+url: https://github.com/lukejenkins/diagtui
+license: Apache-2.0

@@ -109,10 +109,18 @@ def alive(pid: int | None) -> bool:
 
 
 def current(s: Session) -> dict | None:
+    """The session's capture record. Its files are in the session folder, wherever
+    that is now: the folder may have been moved since the record was written."""
     try:
-        return json.loads(_state_path(s).read_text())
+        rec = json.loads(_state_path(s).read_text())
     except (OSError, ValueError):
         return None
+    if not isinstance(rec, dict):
+        return None
+    for k in ("file", "log", "report"):
+        if isinstance(rec.get(k), str):
+            rec[k] = str(s.folder / Path(rec[k]).name)
+    return rec
 
 
 #: The single-code capture for a census report: only that log code, and none of
@@ -123,6 +131,8 @@ ONE_CODE_PLANES_OFF = ["--no-ext-msg-f3", "--no-qsh-trace", "--no-qsh-enable",
 #: When to cycle the radio in a single-code capture: by then the modem has
 #: settled, and the cycle makes it read the cell's system information again.
 RADIO_CYCLE_AT_S = 120
+#: How long "Turn the radio off and on now" keeps the radio off.
+RADIO_OFF_S = 10
 
 
 def one_code_args(code: int) -> list[str]:
@@ -239,7 +249,12 @@ def stop(s: Session, on_line=None) -> dict:
     cap = diaggulp.Capture.load(_state_path(s))
     if cap is None or not cap.alive():
         return {"stopped": False, "why": "nothing running"}
-    got = cap.stop(STOP_TIMEOUT_S, on_progress=lambda done, total, line: emit(line))
+    said: list[str] = []
+
+    def progress(done, total, line) -> None:   # the first line says how long it can take
+        emit(line if said or not total else f"{line} (can take up to {total} s)")
+        said.append(line)
+    got = cap.stop(STOP_TIMEOUT_S, on_progress=progress)
     lines = report_lines(got.get("report"))
     for ln in lines:
         emit(ln)

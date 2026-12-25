@@ -10,8 +10,9 @@ import argparse
 import curses
 import os
 import signal
+import threading
 
-from diagtui import ui
+from diagtui import store, ui
 
 KEYMAP = {
     curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN", curses.KEY_LEFT: "LEFT",
@@ -66,11 +67,16 @@ def run(scr, resume: bool) -> None:
     scr.bkgd(" ", curses.color_pair(ui.NORMAL))
     scr.timeout(250)
     model = ui.Model()
+    model.notice = store.migrate()      # an earlier build's folders, moved once
     model.rescan()
     if resume:
         ui.restore_place(model)
     stop = {"now": False}
-    signal.signal(signal.SIGTERM, lambda *a: stop.update(now=True))
+    # A closed terminal (SIGHUP) ends the loop as SIGTERM does. Its own action is
+    # to kill the process at once, radio off or not.
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, lambda *a: stop.update(now=True))
     while not (model.quit or stop["now"]):
         model.disk_guard()
         scr.erase()
@@ -94,5 +100,15 @@ def main(argv=None) -> int:
     ap.add_argument("--resume", action="store_true", help="reopen the modem and item you were on")
     a = ap.parse_args(argv)
     os.environ.setdefault("ESCDELAY", "25")
-    curses.wrapper(run, a.resume)
+    try:
+        curses.wrapper(run, a.resume)
+    finally:
+        # A job that changes a modem and puts it back runs on a thread that is not
+        # a daemon, so the interpreter does not exit until it is done. Say so.
+        if any(not t.daemon for t in threading.enumerate() if t is not threading.current_thread()):
+            try:
+                print("Finishing the job that was running: it puts the modem back as it "
+                      "was. diagtui exits when it is done.", flush=True)
+            except OSError:                 # the terminal has gone
+                pass
     return 0
